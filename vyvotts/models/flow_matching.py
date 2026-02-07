@@ -1,0 +1,407 @@
+import torch
+import torch.nn as nn
+from typing import Optional, List, Tuple
+from random import random
+
+from .dit import EchoDiT
+
+
+class FlowMatchingEchoDiT(nn.Module):
+    """
+    Flow Matching TTS with EchoDiT architecture.
+
+    Wraps EchoDiT to work with flow matching training and inference.
+    """
+
+    def __init__(
+        self,
+        latent_size: int = 1024,  # DACVAE latent dimension
+        model_size: int = 1024,
+        num_layers: int = 24,
+        num_heads: int = 16,
+        intermediate_size: int = 4096,
+        #
+        text_vocab_size: int = 152000,
+        text_model_size: int = 768,
+        text_num_layers: int = 6,
+        text_num_heads: int = 12,
+        text_intermediate_size: int = 3072,
+        #
+        speaker_patch_size: int = 8,
+        speaker_model_size: int = 512,
+        speaker_num_layers: int = 4,
+        speaker_num_heads: int = 8,
+        speaker_intermediate_size: int = 2048,
+        #
+        timestep_embed_size: int = 256,
+        adaln_rank: int = 128,
+        norm_eps: float = 1e-6,
+        #
+        cfg_dropout: float = 0.1,
+        cfg_dropout_text: float = 0.1,
+        cfg_dropout_speaker: float = 0.1,
+        use_speaker_conditioning: bool = False,
+    ):
+        super().__init__()
+
+        self.latent_size = latent_size
+        self.cfg_dropout = cfg_dropout
+        self.cfg_dropout_text = cfg_dropout_text
+        self.cfg_dropout_speaker = cfg_dropout_speaker
+        self.use_speaker_conditioning = use_speaker_conditioning
+        self.speaker_patch_size = speaker_patch_size
+
+        # EchoDiT backbone
+        self.dit = EchoDiT(
+            latent_size=latent_size,
+            model_size=model_size,
+            num_layers=num_layers,
+            num_heads=num_heads,
+            intermediate_size=intermediate_size,
+            norm_eps=norm_eps,
+            text_vocab_size=text_vocab_size,
+            text_model_size=text_model_size,
+            text_num_layers=text_num_layers,
+            text_num_heads=text_num_heads,
+            text_intermediate_size=text_intermediate_size,
+            speaker_patch_size=speaker_patch_size,
+            speaker_model_size=speaker_model_size,
+            speaker_num_layers=speaker_num_layers,
+            speaker_num_heads=speaker_num_heads,
+            speaker_intermediate_size=speaker_intermediate_size,
+            timestep_embed_size=timestep_embed_size,
+            adaln_rank=adaln_rank,
+        )
+
+        # Null embeddings for unconditional generation (CFG)
+        self.register_buffer(
+            "null_text_embed",
+            torch.zeros(1, 1, text_model_size)
+        )
+
+        if use_speaker_conditioning:
+            # Null speaker must have time_dim = patch_size (minimum for patching)
+            self.register_buffer(
+                "null_speaker_embed",
+                torch.zeros(1, latent_size, speaker_patch_size)
+            )
+
+    def forward(
+        self,
+        latents: torch.Tensor,  # [B, D=1024, T]
+        conditioning_ids: torch.Tensor,  # [B, L] text token IDs
+        timesteps: torch.Tensor,  # [B] timesteps in [0, 1]
+        attention_mask: Optional[torch.Tensor] = None,  # [B, L]
+        speaker_latent: Optional[torch.Tensor] = None,  # [B, D, T_speaker]
+        use_cfg_dropout: bool = True,
+    ) -> torch.Tensor:
+        """
+        Forward pass for training.
+
+        Args:
+            latents: Noisy latents [B, latent_size, T]
+            conditioning_ids: Text token IDs [B, L]
+            timesteps: Timesteps [B] in range [0, 1]
+            attention_mask: Text attention mask [B, L]
+            speaker_latent: Speaker conditioning latents [B, D, T_speaker] (optional)
+            use_cfg_dropout: Whether to apply CFG dropout
+
+        Returns:
+            Predicted velocity [B, latent_size, T]
+        """
+        B = latents.shape[0]
+        device = latents.device
+
+        # Create text mask (True = attend)
+        if attention_mask is None:
+            text_mask = torch.ones(B, conditioning_ids.shape[1], dtype=torch.bool, device=device)
+        else:
+            text_mask = attention_mask.bool()
+
+        # Independent classifier-free guidance dropout (EchoTTS style)
+        # Text and speaker are dropped independently at separate rates
+        use_null_speaker = False
+        if self.training and use_cfg_dropout:
+            # Text dropout (independent)
+            text_cfg_mask = torch.rand(B, device=device) < self.cfg_dropout_text
+            if text_cfg_mask.any():
+                conditioning_ids = conditioning_ids.clone()
+                conditioning_ids[text_cfg_mask] = 0  # Pad token
+
+            # Speaker dropout (independent, separate random draw)
+            if self.use_speaker_conditioning and speaker_latent is not None:
+                speaker_cfg_mask = torch.rand(B, device=device) < self.cfg_dropout_speaker
+                if speaker_cfg_mask.any():
+                    # Replace dropped speakers with null embedding
+                    speaker_latent = speaker_latent.clone()
+                    null_speaker = self.null_speaker_embed.expand(speaker_cfg_mask.sum(), -1, -1)
+                    # Pad null_speaker to match speaker_latent time dimension
+                    if null_speaker.shape[2] < speaker_latent.shape[2]:
+                        null_speaker = torch.nn.functional.pad(
+                            null_speaker,
+                            (0, speaker_latent.shape[2] - null_speaker.shape[2]),
+                            value=0.0
+                        )
+                    speaker_latent[speaker_cfg_mask] = null_speaker[:, :, :speaker_latent.shape[2]]
+
+        # Precompute KV caches for text
+        kv_cache_text = self.dit.get_kv_cache_text(conditioning_ids, text_mask)
+
+        # Speaker conditioning
+        if self.use_speaker_conditioning and speaker_latent is not None:
+            # Speaker mask based on number of patches
+            num_speaker_patches = speaker_latent.shape[2] // self.dit.speaker_patch_size
+            speaker_mask = torch.ones(B, num_speaker_patches, dtype=torch.bool, device=device)
+            kv_cache_speaker = self.dit.get_kv_cache_speaker(speaker_latent)
+        else:
+            # Null speaker (no speaker conditioning)
+            # Create null speaker with time dim = patch_size (minimum for patching)
+            null_speaker = self.null_speaker_embed.expand(B, -1, -1) if self.use_speaker_conditioning else torch.zeros(B, self.latent_size, self.speaker_patch_size, device=device)
+            kv_cache_speaker = self.dit.get_kv_cache_speaker(null_speaker)
+            # Speaker mask: null_speaker has speaker_patch_size timesteps, which creates 1 patch
+            num_null_patches = self.speaker_patch_size // self.dit.speaker_patch_size
+            speaker_mask = torch.ones(B, num_null_patches, dtype=torch.bool, device=device)
+
+        # DiT forward
+        velocity = self.dit(
+            x=latents,
+            t=timesteps,
+            text_mask=text_mask,
+            speaker_mask=speaker_mask,
+            kv_cache_text=kv_cache_text,
+            kv_cache_speaker=kv_cache_speaker,
+            start_pos=None,
+            kv_cache_latent=None,
+        )
+
+        return velocity
+
+    def forward_with_cfg(
+        self,
+        latents: torch.Tensor,
+        conditioning_ids: torch.Tensor,
+        timesteps: torch.Tensor,
+        cfg_scale: float = 2.0,
+        attention_mask: Optional[torch.Tensor] = None,
+        speaker_latent: Optional[torch.Tensor] = None,
+        cfg_mode: str = "joint",
+        cfg_scale_text: Optional[float] = None,
+        cfg_scale_speaker: Optional[float] = None,
+        step_idx: Optional[int] = None,
+    ) -> torch.Tensor:
+        """
+        Forward pass with classifier-free guidance (inference).
+
+        Supports three CFG modes from Echo paper:
+        - joint: Drop both text and speaker together (2x NFE)
+        - independent: Separate guidance for text and speaker (3x NFE)
+        - alternating: Alternate between text and speaker guidance each step (2x NFE)
+
+        Args:
+            latents: Noisy latents [B, D, T]
+            conditioning_ids: Text token IDs [B, L]
+            timesteps: Timesteps [B]
+            cfg_scale: Joint guidance scale (used for joint mode)
+            attention_mask: Text attention mask [B, L]
+            speaker_latent: Speaker conditioning [B, D, T_speaker]
+            cfg_mode: "joint", "independent", or "alternating"
+            cfg_scale_text: Text guidance scale (for independent/alternating)
+            cfg_scale_speaker: Speaker guidance scale (for independent/alternating)
+            step_idx: Current step index (for alternating mode)
+
+        Returns:
+            Guided velocity prediction [B, D, T]
+        """
+        if cfg_scale == 1.0 and cfg_mode == "joint":
+            return self.forward(
+                latents, conditioning_ids, timesteps,
+                attention_mask, speaker_latent, use_cfg_dropout=False
+            )
+
+        B = latents.shape[0]
+        device = latents.device
+
+        # Default scales for independent/alternating
+        if cfg_scale_text is None:
+            cfg_scale_text = cfg_scale
+        if cfg_scale_speaker is None:
+            cfg_scale_speaker = cfg_scale
+
+        # Conditional prediction (always needed)
+        v_cond = self.forward(
+            latents, conditioning_ids, timesteps,
+            attention_mask, speaker_latent, use_cfg_dropout=False
+        )
+
+        if cfg_mode == "joint":
+            # Joint unconditional: drop both text and speaker
+            null_ids = torch.zeros_like(conditioning_ids)
+            # Create null speaker if using speaker conditioning
+            null_speaker = None
+            if self.use_speaker_conditioning and speaker_latent is not None:
+                null_speaker = self.null_speaker_embed.expand(B, -1, -1)
+
+            v_uncond = self.forward(
+                latents, null_ids, timesteps,
+                attention_mask, null_speaker, use_cfg_dropout=False
+            )
+
+            # CFG: v = v_uncond + scale * (v_cond - v_uncond)
+            v_guided = v_uncond + cfg_scale * (v_cond - v_uncond)
+
+        elif cfg_mode == "independent":
+            # Independent guidance: separate scales for text and speaker (3x NFE)
+            # v = v_cond + w_text*(v_cond - v_uncond_text) + w_speaker*(v_cond - v_uncond_speaker)
+
+            # Unconditional text (keep speaker)
+            null_ids = torch.zeros_like(conditioning_ids)
+            v_uncond_text = self.forward(
+                latents, null_ids, timesteps,
+                attention_mask, speaker_latent, use_cfg_dropout=False
+            )
+
+            # Unconditional speaker (keep text)
+            null_speaker = None
+            if self.use_speaker_conditioning and speaker_latent is not None:
+                null_speaker = self.null_speaker_embed.expand(B, -1, -1)
+
+            v_uncond_speaker = self.forward(
+                latents, conditioning_ids, timesteps,
+                attention_mask, null_speaker, use_cfg_dropout=False
+            )
+
+            # Independent CFG formula
+            v_guided = (
+                v_cond
+                + cfg_scale_text * (v_cond - v_uncond_text)
+                + cfg_scale_speaker * (v_cond - v_uncond_speaker)
+            )
+
+        elif cfg_mode == "alternating":
+            # Alternating guidance: alternate between text and speaker each step (2x NFE)
+            if step_idx is None:
+                step_idx = 0
+
+            if step_idx % 2 == 0:
+                # Text guidance step
+                null_ids = torch.zeros_like(conditioning_ids)
+                v_uncond = self.forward(
+                    latents, null_ids, timesteps,
+                    attention_mask, speaker_latent, use_cfg_dropout=False
+                )
+                v_guided = v_cond + cfg_scale_text * (v_cond - v_uncond)
+            else:
+                # Speaker guidance step
+                null_speaker = None
+                if self.use_speaker_conditioning and speaker_latent is not None:
+                    null_speaker = self.null_speaker_embed.expand(B, -1, -1)
+
+                v_uncond = self.forward(
+                    latents, conditioning_ids, timesteps,
+                    attention_mask, null_speaker, use_cfg_dropout=False
+                )
+                v_guided = v_cond + cfg_scale_speaker * (v_cond - v_uncond)
+
+        else:
+            raise ValueError(f"Unknown CFG mode: {cfg_mode}. Use 'joint', 'independent', or 'alternating'")
+
+        return v_guided
+
+    @torch.no_grad()
+    def encode_text(
+        self,
+        conditioning_ids: torch.Tensor,
+        attention_mask: Optional[torch.Tensor] = None,
+    ) -> List[Tuple[torch.Tensor, torch.Tensor]]:
+        """Encode text and return KV cache."""
+        if attention_mask is None:
+            attention_mask = torch.ones_like(conditioning_ids, dtype=torch.bool)
+        return self.dit.get_kv_cache_text(conditioning_ids, attention_mask)
+
+    def get_num_params(self):
+        """Get parameter counts."""
+        total = sum(p.numel() for p in self.parameters())
+        dit = sum(p.numel() for p in self.dit.parameters())
+        text_encoder = sum(p.numel() for p in self.dit.text_encoder.parameters())
+        speaker_encoder = sum(p.numel() for p in self.dit.speaker_encoder.parameters())
+
+        return {
+            "total": total,
+            "dit": dit,
+            "text_encoder": text_encoder,
+            "speaker_encoder": speaker_encoder,
+            "dit_blocks": dit - text_encoder - speaker_encoder,
+        }
+
+    def gradient_checkpointing_enable(self, gradient_checkpointing_kwargs=None):
+        """
+        Enable gradient checkpointing for the model.
+        This is required by HuggingFace Trainer.
+        """
+        if hasattr(self.dit, 'gradient_checkpointing_enable'):
+            self.dit.gradient_checkpointing_enable(gradient_checkpointing_kwargs)
+        else:
+            # Manual gradient checkpointing for EchoDiT
+            if hasattr(self.dit, 'gradient_checkpointing'):
+                self.dit.gradient_checkpointing = True
+
+    def gradient_checkpointing_disable(self):
+        """
+        Disable gradient checkpointing for the model.
+        This is required by HuggingFace Trainer.
+        """
+        if hasattr(self.dit, 'gradient_checkpointing_disable'):
+            self.dit.gradient_checkpointing_disable()
+        else:
+            # Manual gradient checkpointing for EchoDiT
+            if hasattr(self.dit, 'gradient_checkpointing'):
+                self.dit.gradient_checkpointing = False
+
+
+def create_flow_matching_echodit(
+    latent_size: int = 1024,
+    model_size: int = 1024,
+    num_layers: int = 24,
+    num_heads: int = 16,
+    intermediate_size: int = 4096,
+    text_vocab_size: int = 152000,
+    cfg_dropout: float = 0.1,
+    cfg_dropout_text: float = 0.1,
+    cfg_dropout_speaker: float = 0.1,
+    use_speaker_conditioning: bool = False,
+    **kwargs,
+) -> FlowMatchingEchoDiT:
+    """
+    Factory function to create FlowMatchingEchoDiT model.
+
+    Args:
+        latent_size: DACVAE latent dimension (1024)
+        model_size: DiT hidden dimension
+        num_layers: Number of DiT layers
+        num_heads: Number of attention heads
+        intermediate_size: MLP intermediate size
+        text_vocab_size: Text vocabulary size
+        cfg_dropout: Classifier-free guidance dropout rate (legacy, for joint dropout)
+        cfg_dropout_text: Text CFG dropout rate (EchoTTS style, 10%)
+        cfg_dropout_speaker: Speaker CFG dropout rate (EchoTTS style, 10%)
+        use_speaker_conditioning: Enable speaker conditioning
+        **kwargs: Additional arguments
+
+    Returns:
+        FlowMatchingEchoDiT model
+    """
+    model = FlowMatchingEchoDiT(
+        latent_size=latent_size,
+        model_size=model_size,
+        num_layers=num_layers,
+        num_heads=num_heads,
+        intermediate_size=intermediate_size,
+        text_vocab_size=text_vocab_size,
+        cfg_dropout=cfg_dropout,
+        cfg_dropout_text=cfg_dropout_text,
+        cfg_dropout_speaker=cfg_dropout_speaker,
+        use_speaker_conditioning=use_speaker_conditioning,
+        **kwargs,
+    )
+
+    return model

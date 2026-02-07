@@ -2,6 +2,9 @@
 __pycache__/
 *.py[codz]
 *$py.class
+checkpoints
+wandb
+finetune_data
 
 # C extensions
 *.so

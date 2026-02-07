@@ -1,0 +1,204 @@
+import torch
+import torch.nn as nn
+from typing import Optional, TYPE_CHECKING
+from tqdm import tqdm
+
+if TYPE_CHECKING:
+    from vyvotts.caching import SCMContext
+
+
+def temporal_score_rescaling(v: torch.Tensor, k: float = 1.0, sigma: float = 3.0) -> torch.Tensor:
+    if k == 1.0:
+        return v
+    std = v.std(dim=-1, keepdim=True)
+    rescale_factor = k * (std + sigma / k) / (std + sigma + 1e-8)
+    return v * rescale_factor
+
+
+class ODESolver:
+
+    @classmethod
+    @torch.no_grad()
+    def sample(
+        cls,
+        model: nn.Module,
+        conditioning_ids: torch.Tensor,
+        num_steps: int = 30,
+        latent_shape: tuple = (1, 128, 640),
+        solver: str = "euler",
+        cfg_scale: float = 2.0,
+        cfg_mode: str = "joint",
+        cfg_scale_text: Optional[float] = None,
+        cfg_scale_speaker: Optional[float] = None,
+        cfg_min_t: float = 0.0,
+        cfg_max_t: float = 1.0,
+        initial_noise_scale: float = 1.0,
+        temporal_rescale_k: float = 1.0,
+        temporal_rescale_sigma: float = 3.0,
+        conditioning_mask: Optional[torch.Tensor] = None,
+        show_progress: bool = False,
+        device: Optional[torch.device] = None,
+        target_latent_std: Optional[float] = None,
+        scm_ctx: Optional["SCMContext"] = None,
+    ) -> torch.Tensor:
+        if device is None:
+            device = next(model.parameters()).device
+
+        batch_size = latent_shape[0]
+
+        # Start from noise
+        x = torch.randn(latent_shape, device=device) * initial_noise_scale
+
+        # Move to device
+        conditioning_ids = conditioning_ids.to(device)
+        if conditioning_mask is not None:
+            conditioning_mask = conditioning_mask.to(device)
+
+        dt = 1.0 / num_steps
+
+        # Pre-compute timesteps on GPU
+        timesteps = torch.linspace(0, 1 - dt, num_steps, device=device)
+
+        iterator = range(num_steps)
+        if show_progress:
+            iterator = tqdm(iterator, desc="Generating")
+
+        # Reset SCM context if provided
+        if scm_ctx is not None:
+            scm_ctx.reset()
+
+        if solver == "euler":
+            # Optimized Euler: pre-computed timesteps with SCM-based step skipping
+            for i in iterator:
+                t = timesteps[i].item()
+                t_tensor = timesteps[i].unsqueeze(0).expand(batch_size)
+
+                apply_cfg = cfg_min_t <= t <= cfg_max_t and cfg_scale != 1.0
+
+                if scm_ctx is not None and not scm_ctx.is_compute_step(i):
+                    # Cache step: predict velocity, skip model forward entirely
+                    v = scm_ctx.predictor.predict()
+                    scm_ctx.cached_steps += 1
+                else:
+                    # Compute step: run model normally
+                    if not apply_cfg:
+                        v = model(x, conditioning_ids, t_tensor, conditioning_mask)
+                    else:
+                        v = model.forward_with_cfg(
+                            x, conditioning_ids, t_tensor,
+                            cfg_scale=cfg_scale,
+                            attention_mask=conditioning_mask,
+                            speaker_latent=None,
+                            cfg_mode=cfg_mode,
+                            cfg_scale_text=cfg_scale_text,
+                            cfg_scale_speaker=cfg_scale_speaker,
+                            step_idx=i,
+                        )
+                    # Update predictor with computed velocity
+                    if scm_ctx is not None:
+                        scm_ctx.predictor.update(v)
+
+                if temporal_rescale_k != 1.0:
+                    v = temporal_score_rescaling(v, k=temporal_rescale_k, sigma=temporal_rescale_sigma)
+
+                if scm_ctx is not None:
+                    scm_ctx.total_steps += 1
+
+                x = x + dt * v
+
+        elif solver == "heun":
+            # Note: Caching not implemented for Heun solver (predictor-corrector)
+            for i in iterator:
+                t = i * dt
+                t_tensor = torch.full((batch_size,), t, device=device)
+                t_next_tensor = torch.full((batch_size,), t + dt, device=device)
+
+                apply_cfg = cfg_min_t <= t <= cfg_max_t and cfg_scale != 1.0
+
+                # Predictor
+                if not apply_cfg:
+                    v1 = model(x, conditioning_ids, t_tensor, conditioning_mask)
+                else:
+                    v1 = model.forward_with_cfg(
+                        x, conditioning_ids, t_tensor,
+                        cfg_scale=cfg_scale,
+                        attention_mask=conditioning_mask,
+                        speaker_latent=None,
+                        cfg_mode=cfg_mode,
+                        cfg_scale_text=cfg_scale_text,
+                        cfg_scale_speaker=cfg_scale_speaker,
+                        step_idx=i,
+                    )
+
+                if temporal_rescale_k != 1.0:
+                    v1 = temporal_score_rescaling(v1, k=temporal_rescale_k, sigma=temporal_rescale_sigma)
+
+                x_pred = x + dt * v1
+
+                # Corrector
+                t_next = t + dt
+                apply_cfg_next = cfg_min_t <= t_next <= cfg_max_t and cfg_scale != 1.0
+
+                if not apply_cfg_next:
+                    v2 = model(x_pred, conditioning_ids, t_next_tensor, conditioning_mask)
+                else:
+                    v2 = model.forward_with_cfg(
+                        x_pred, conditioning_ids, t_next_tensor,
+                        cfg_scale=cfg_scale,
+                        attention_mask=conditioning_mask,
+                        speaker_latent=None,
+                        cfg_mode=cfg_mode,
+                        cfg_scale_text=cfg_scale_text,
+                        cfg_scale_speaker=cfg_scale_speaker,
+                        step_idx=i + 1,
+                    )
+
+                if temporal_rescale_k != 1.0:
+                    v2 = temporal_score_rescaling(v2, k=temporal_rescale_k, sigma=temporal_rescale_sigma)
+
+                x = x + dt * (v1 + v2) / 2
+
+        elif solver == "rk4":
+            for i in iterator:
+                t = i * dt
+                t_tensor = torch.full((batch_size,), t, device=device)
+                t_half_tensor = torch.full((batch_size,), t + dt / 2, device=device)
+                t_next_tensor = torch.full((batch_size,), t + dt, device=device)
+
+                apply_cfg = cfg_min_t <= t <= cfg_max_t and cfg_scale != 1.0
+
+                def get_velocity(x_in, t_in):
+                    if not apply_cfg:
+                        v = model(x_in, conditioning_ids, t_in, conditioning_mask)
+                    else:
+                        v = model.forward_with_cfg(
+                            x_in, conditioning_ids, t_in,
+                            cfg_scale=cfg_scale,
+                            attention_mask=conditioning_mask,
+                            speaker_latent=None,
+                            cfg_mode=cfg_mode,
+                            cfg_scale_text=cfg_scale_text,
+                            cfg_scale_speaker=cfg_scale_speaker,
+                            step_idx=i,
+                        )
+                    if temporal_rescale_k != 1.0:
+                        v = temporal_score_rescaling(v, k=temporal_rescale_k, sigma=temporal_rescale_sigma)
+                    return v
+
+                k1 = get_velocity(x, t_tensor)
+                k2 = get_velocity(x + dt / 2 * k1, t_half_tensor)
+                k3 = get_velocity(x + dt / 2 * k2, t_half_tensor)
+                k4 = get_velocity(x + dt * k3, t_next_tensor)
+
+                x = x + dt / 6 * (k1 + 2 * k2 + 2 * k3 + k4)
+
+        else:
+            raise ValueError(f"Unknown solver: {solver}")
+
+        # Rescale latents
+        if target_latent_std is not None and target_latent_std > 0:
+            current_std = x.std()
+            if current_std > 1e-6:
+                x = x * (target_latent_std / current_std)
+
+        return x

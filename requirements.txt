@@ -1,0 +1,14 @@
+torch
+transformers
+datasets==3.4.1
+wandb
+accelerate
+liger_kernel
+tiktoken
+einops
+rotary-embedding-torch
+soundfile
+librosa
+torchaudio
+torchcodec
+descript-audiotools>=0.7.2

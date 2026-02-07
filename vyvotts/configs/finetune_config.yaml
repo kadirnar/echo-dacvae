@@ -1,0 +1,142 @@
+# EchoDiT Fine-tuning Configuration
+# Fine-tune pretrained model on custom dataset
+
+# ============================================================================
+# Pretrained Model
+# ============================================================================
+
+pretrained_checkpoint: "/scratch/huggingface/emilia-yodas-dacvae_tokenized/checkpoints/echodit_1b/final/flow_model/pytorch_model.bin"
+resume_from_checkpoint: null  # Set to checkpoint path to resume training
+
+# ============================================================================
+# Fine-tuning Strategy
+# ============================================================================
+
+# Layer freezing options
+freeze_text_encoder: false     # Freeze text encoder (recommended for small datasets)
+freeze_speaker_encoder: true   # Freeze speaker encoder
+freeze_first_n_layers: 0       # Freeze first N DiT layers (0 = none)
+unfreeze_last_n_layers: 24     # Only train last N layers (24 = all)
+
+# Fine-tuning specific settings
+finetune_mode: "full"          # "full", "lora", "adapter" (lora/adapter not implemented yet)
+
+# ============================================================================
+# Model Configuration (must match pretrained model)
+# ============================================================================
+
+dacvae_model: "facebook/dacvae-watermarked"
+dacvae_latent_dim: 128
+
+model_size: 1024
+num_layers: 24
+num_heads: 16
+intermediate_size: 4096
+
+text_vocab_size: 100312    # tiktoken cl100k_base (100277) + special tokens (10) + emotion tags (25)
+text_model_size: 768
+text_num_layers: 6
+text_num_heads: 12
+text_intermediate_size: 3072
+
+speaker_patch_size: 4  # Must match pretrained checkpoint (Echo paper uses 4)
+speaker_model_size: 512
+speaker_num_layers: 4
+speaker_num_heads: 8
+speaker_intermediate_size: 2048
+use_speaker_conditioning: true  # Enable speaker conditioning (EchoTTS style)
+
+timestep_embed_size: 256
+adaln_rank: 128
+norm_eps: 1.0e-6
+cfg_dropout: 0.1
+cfg_dropout_text: 0.1      # Independent text dropout (EchoTTS: 10%)
+cfg_dropout_speaker: 0.1   # Independent speaker dropout (EchoTTS: 10%)
+
+# ============================================================================
+# Fine-tuning Training Configuration
+# ============================================================================
+
+epochs: 100
+batch_size: 16  # Reduced for XLarge model (needs more VRAM)
+number_processes: 8
+learning_rate: 1.0e-5
+weight_decay: 0.01
+warmup_steps: 500
+warmup_ratio: 0.05
+gradient_accumulation_steps: 4  # Effective batch = 32 x 4 = 128
+max_grad_norm: 0.5
+save_steps: 1000
+logging_steps: 10
+eval_steps: 500
+
+# Learning rate schedule
+lr_scheduler_type: "cosine"
+lr_min_ratio: 0.1              # Final LR = 10% of initial
+
+# ============================================================================
+# Dataset (Local prepared dataset only)
+# ============================================================================
+
+TTS_dataset_local: "./finetune_data"          # Path to prepared dataset (latents + conditioning_ids)
+
+# ============================================================================
+# Special Tokens (must match pretrained model)
+# ============================================================================
+
+tokeniser_length: 100277
+start_of_text: 100278
+end_of_text: 100279
+start_of_speech: 100280
+end_of_speech: 100281
+start_of_human: 100282
+end_of_human: 100283
+start_of_ai: 100284
+end_of_ai: 100285
+pad_token: 100286
+
+# ============================================================================
+# Paths and Naming
+# ============================================================================
+
+save_folder: "checkpoints/echodit_finetuned"
+project_name: "vyvo-echodit-finetune"
+run_name: "echodit-finetune-andrew"
+
+# ============================================================================
+# Hardware Optimization
+# ============================================================================
+
+use_fsdp: false
+mixed_precision: "bf16"
+use_flash_attention: true
+gradient_checkpointing: true   # Enable for fine-tuning (saves memory)
+dataloader_num_workers: 4
+dataloader_pin_memory: true
+dataloader_drop_last: true
+
+# ============================================================================
+# Validation
+# ============================================================================
+
+do_validation: false  # Disabled to save GPU memory during fine-tuning
+validation_steps: 500
+validation_samples: 4
+validation_ode_steps: 50
+validation_cfg_scale: 2.5
+validation_solver: "heun"
+
+# ============================================================================
+# Flow Matching
+# ============================================================================
+
+flow_sigma_min: 1.0e-4
+flow_velocity_weighted: false
+
+# ============================================================================
+# EMA (Exponential Moving Average) - Recommended for fine-tuning
+# ============================================================================
+
+use_ema: true
+ema_decay: 0.9999
+ema_update_every: 10

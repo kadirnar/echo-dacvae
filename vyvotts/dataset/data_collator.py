@@ -1,0 +1,245 @@
+import torch
+import numpy as np
+from typing import List, Dict, Any, Optional
+from torch.nn.utils.rnn import pad_sequence
+
+
+class FlowMatchingDataCollator:
+    """
+    Data collator for mixed text QA + TTS flow matching batches.
+
+    Handles:
+    - Text QA data: input_ids, labels, attention_mask
+    - TTS data: latents (continuous numpy arrays), conditioning_ids
+    - Variable-length sequences with padding
+
+    Args:
+        pad_token: Token ID for padding
+        latent_pad_value: Value for padding latents (default: 0.0)
+    """
+
+    def __init__(
+        self,
+        pad_token: int = 151676,
+        latent_pad_value: float = 0.0,
+    ):
+        self.pad_token = pad_token
+        self.latent_pad_value = latent_pad_value
+
+    def __call__(self, features: List[Dict[str, Any]]) -> Dict[str, torch.Tensor]:
+        """
+        Collate batch of features.
+
+        Args:
+            features: List of dataset samples
+
+        Returns:
+            Batched dictionary with appropriate padding
+        """
+        # Separate by data type
+        text_samples = [f for f in features if "input_ids" in f and "latents" not in f]
+        tts_samples = [f for f in features if "latents" in f]
+
+        batch = {}
+
+        # Collate text QA data
+        if text_samples:
+            batch.update(self._collate_text(text_samples))
+            batch["data_type"] = "text"
+
+        # Collate TTS data
+        if tts_samples:
+            batch.update(self._collate_tts(tts_samples))
+            batch["data_type"] = "tts"
+
+        # Mixed batch (shouldn't happen with GradualRatioDataset, but handle it)
+        if text_samples and tts_samples:
+            batch["data_type"] = "mixed"
+
+        return batch
+
+    def _collate_text(self, samples: List[Dict[str, Any]]) -> Dict[str, torch.Tensor]:
+        """
+        Collate text QA samples.
+
+        Args:
+            samples: List of text samples with input_ids, labels, attention_mask
+
+        Returns:
+            Dictionary with padded tensors
+        """
+        # Extract sequences
+        input_ids = [torch.tensor(s["input_ids"], dtype=torch.long) for s in samples]
+        labels = [
+            torch.tensor(s.get("labels", s["input_ids"]), dtype=torch.long)
+            for s in samples
+        ]
+
+        # Pad sequences
+        input_ids_padded = pad_sequence(
+            input_ids, batch_first=True, padding_value=self.pad_token
+        )
+        labels_padded = pad_sequence(
+            labels, batch_first=True, padding_value=-100  # Ignore index for loss
+        )
+
+        # Create attention mask
+        if "attention_mask" in samples[0]:
+            attention_mask = [
+                torch.tensor(s["attention_mask"], dtype=torch.long) for s in samples
+            ]
+            attention_mask_padded = pad_sequence(
+                attention_mask, batch_first=True, padding_value=0
+            )
+        else:
+            attention_mask_padded = (input_ids_padded != self.pad_token).long()
+
+        return {
+            "input_ids": input_ids_padded,
+            "labels": labels_padded,
+            "attention_mask": attention_mask_padded,
+        }
+
+    def _collate_tts(self, samples: List[Dict[str, Any]]) -> Dict[str, torch.Tensor]:
+        """
+        Collate TTS samples with continuous latents and speaker reference.
+
+        Args:
+            samples: List of TTS samples with latents, conditioning_ids, speaker_latents
+
+        Returns:
+            Dictionary with padded tensors
+        """
+        # Extract latents (numpy arrays) and convert to tensors
+        latents_list = []
+        for s in samples:
+            latent = s["latents"]
+            if isinstance(latent, np.ndarray):
+                latent = torch.from_numpy(latent).float()
+            elif not isinstance(latent, torch.Tensor):
+                latent = torch.tensor(latent, dtype=torch.float32)
+            latents_list.append(latent)  # [D, T]
+
+        # Pad latents along time dimension
+        # First transpose to [T, D] for pad_sequence, then back to [D, T]
+        latents_transposed = [l.transpose(0, 1) for l in latents_list]  # [T, D]
+        latents_padded = pad_sequence(
+            latents_transposed, batch_first=True, padding_value=self.latent_pad_value
+        )  # [B, T_max, D]
+        latents_padded = latents_padded.transpose(1, 2)  # [B, D, T_max]
+
+        # Create latent mask (1 for valid, 0 for padding)
+        batch_size = len(latents_list)
+        max_len = latents_padded.shape[2]
+        latent_mask = torch.zeros(batch_size, max_len, dtype=torch.bool)
+        for i, latent in enumerate(latents_list):
+            latent_mask[i, : latent.shape[1]] = True
+
+        # Extract and pad conditioning IDs
+        conditioning_ids = [
+            torch.tensor(s["conditioning_ids"], dtype=torch.long) for s in samples
+        ]
+        conditioning_ids_padded = pad_sequence(
+            conditioning_ids, batch_first=True, padding_value=self.pad_token
+        )
+
+        # Create attention mask for conditioning
+        conditioning_mask = (conditioning_ids_padded != self.pad_token).long()
+
+        result = {
+            "latents": latents_padded,
+            "latent_mask": latent_mask,
+            "conditioning_ids": conditioning_ids_padded,
+            "conditioning_mask": conditioning_mask,
+        }
+
+        # Extract and pad speaker latents if present
+        if "speaker_latents" in samples[0]:
+            speaker_latents_list = []
+            for s in samples:
+                speaker_latent = s["speaker_latents"]
+                if isinstance(speaker_latent, np.ndarray):
+                    speaker_latent = torch.from_numpy(speaker_latent).float()
+                elif not isinstance(speaker_latent, torch.Tensor):
+                    speaker_latent = torch.tensor(speaker_latent, dtype=torch.float32)
+                speaker_latents_list.append(speaker_latent)  # [D, T_speaker]
+
+            # Pad speaker latents along time dimension
+            speaker_transposed = [l.transpose(0, 1) for l in speaker_latents_list]  # [T, D]
+            speaker_padded = pad_sequence(
+                speaker_transposed, batch_first=True, padding_value=self.latent_pad_value
+            )  # [B, T_max_speaker, D]
+            speaker_padded = speaker_padded.transpose(1, 2)  # [B, D, T_max_speaker]
+
+            # Create speaker mask
+            max_speaker_len = speaker_padded.shape[2]
+            speaker_mask = torch.zeros(batch_size, max_speaker_len, dtype=torch.bool)
+            for i, speaker_latent in enumerate(speaker_latents_list):
+                speaker_mask[i, : speaker_latent.shape[1]] = True
+
+            result["speaker_latents"] = speaker_padded
+            result["speaker_mask"] = speaker_mask
+
+        return result
+
+
+def create_data_collator(pad_token: int = 151676) -> FlowMatchingDataCollator:
+    """
+    Factory function to create data collator.
+
+    Args:
+        pad_token: Padding token ID
+
+    Returns:
+        FlowMatchingDataCollator instance
+    """
+    return FlowMatchingDataCollator(pad_token=pad_token)
+
+
+class SimpleTextCollator:
+    """
+    Simple collator for text-only data (for text QA dataset).
+
+    Args:
+        pad_token: Padding token ID
+    """
+
+    def __init__(self, pad_token: int = 151676):
+        self.pad_token = pad_token
+
+    def __call__(self, features: List[Dict[str, Any]]) -> Dict[str, torch.Tensor]:
+        """Collate text features."""
+        input_ids = [torch.tensor(f["input_ids"], dtype=torch.long) for f in features]
+        labels = [
+            torch.tensor(f.get("labels", f["input_ids"]), dtype=torch.long)
+            for f in features
+        ]
+
+        input_ids_padded = pad_sequence(
+            input_ids, batch_first=True, padding_value=self.pad_token
+        )
+        labels_padded = pad_sequence(labels, batch_first=True, padding_value=-100)
+        attention_mask = (input_ids_padded != self.pad_token).long()
+
+        return {
+            "input_ids": input_ids_padded,
+            "labels": labels_padded,
+            "attention_mask": attention_mask,
+        }
+
+
+class SimpleTTSCollator:
+    """
+    Simple collator for TTS-only data.
+
+    Args:
+        pad_token: Padding token ID
+    """
+
+    def __init__(self, pad_token: int = 151676):
+        self.pad_token = pad_token
+
+    def __call__(self, features: List[Dict[str, Any]]) -> Dict[str, torch.Tensor]:
+        """Collate TTS features."""
+        collator = FlowMatchingDataCollator(pad_token=self.pad_token)
+        return collator._collate_tts(features)

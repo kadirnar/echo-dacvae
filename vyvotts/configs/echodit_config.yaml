@@ -1,0 +1,200 @@
+# EchoDiT Flow Matching TTS Configuration
+# Based on EchoDiT paper architecture with DACVAE continuous latents
+
+# ============================================================================
+# Model Configuration - EchoDiT Architecture
+# ============================================================================
+
+# DACVAE Configuration
+dacvae_model: "facebook/dacvae-watermarked"
+dacvae_latent_dim: 128  # Actual DACVAE latent dimension (verified from data)
+dacvae_sample_rate: 44100
+
+# EchoDiT Main Model (~1B parameters)
+model_size: 1024           # Main model hidden dimension
+num_layers: 24             # Number of DiT blocks
+num_heads: 16              # Attention heads
+intermediate_size: 4096    # MLP intermediate size (4x model_size)
+
+# Text Encoder (built-in to EchoDiT)
+text_vocab_size: 100312    # tiktoken cl100k_base (100277) + special tokens (10) + emotion tags (25)
+text_model_size: 768       # Text encoder hidden size
+text_num_layers: 6         # Text encoder depth
+text_num_heads: 12         # Text encoder attention heads
+text_intermediate_size: 3072  # Text encoder MLP size
+
+# Speaker Encoder (for speaker conditioning)
+speaker_patch_size: 4      # Patch size for speaker latents (Echo paper uses 4)
+speaker_model_size: 512    # Speaker encoder hidden size
+speaker_num_layers: 4      # Speaker encoder depth
+speaker_num_heads: 8       # Speaker encoder attention heads
+speaker_intermediate_size: 2048  # Speaker encoder MLP size
+use_speaker_conditioning: true  # Enable speaker conditioning (EchoTTS style)
+
+# Conditioning
+timestep_embed_size: 256   # Timestep embedding dimension
+adaln_rank: 128            # Low-rank AdaLN rank (for efficiency)
+norm_eps: 1.0e-6           # Normalization epsilon
+
+# Flow Matching Configuration
+flow_sigma_min: 1.0e-4     # Minimum noise for stability
+cfg_dropout: 0.1           # Joint classifier-free guidance dropout (legacy)
+cfg_dropout_text: 0.1      # Independent text dropout (EchoTTS: 10%)
+cfg_dropout_speaker: 0.1   # Independent speaker dropout (EchoTTS: 10%)
+
+# Timestep Distribution (Echo paper uses stratified logit-normal)
+timestep_distribution: "stratified_logit_normal"  # "uniform", "logit_normal", "stratified_logit_normal"
+logit_normal_loc: 0.0      # Mean for logit-normal distribution
+logit_normal_scale: 1.0    # Scale for logit-normal distribution
+num_strata: 10             # Number of strata for stratified sampling
+
+# ODE Solver
+ode_solver: "euler"        # "euler", "heun", "rk4"
+ode_steps_inference: 30    # Inference steps (30 works well as per Echo paper)
+
+# CFG Configuration (Inference)
+cfg_scale: 2.0             # Joint guidance scale
+cfg_mode: "independent"    # "joint", "independent", or "alternating"
+cfg_scale_text: 2.0        # Text guidance scale (for independent/alternating)
+cfg_scale_speaker: 1.5     # Speaker guidance scale (for independent/alternating)
+cfg_min_t: 0.5             # Minimum timestep to apply CFG (0.5 often works well)
+cfg_max_t: 1.0             # Maximum timestep to apply CFG
+
+# Noise and Rescaling (Inference)
+initial_noise_scale: 0.9   # Scale initial noise (0.8-0.9 reduces artifacts)
+temporal_rescale_k: 1.0    # Temporal rescaling factor (1.2=flat, 0.96=sharp, 1.0=off)
+temporal_rescale_sigma: 3.0  # Temporal rescaling sigma
+
+# ============================================================================
+# Training Configuration
+# ============================================================================
+
+# Use EchoDiT architecture
+use_echodit: true          # Set to false to use original DiT
+
+# Training Arguments (~1B model)
+epochs: 10
+batch_size: 64             # Larger batch for smaller model
+number_processes: 8
+learning_rate: 1.0e-4
+weight_decay: 0.01
+warmup_steps: 2000
+gradient_accumulation_steps: 4  # Effective batch = 32 * 4 = 128
+max_grad_norm: 1.0
+save_steps: 2000
+logging_steps: 10
+eval_steps: 1000
+
+# Layer Freezing Configuration (for pretraining)
+freeze_text_encoder: false     # Set to true to freeze text encoder (default: false = train text encoder)
+freeze_speaker_encoder: true   # Set to false to train speaker encoder (default: true = frozen)
+freeze_first_n_layers: 0       # Number of first DiT layers to freeze (default: 0 = none frozen)
+
+# Dataset Mixing
+ratio: "1:1"          # Equal text and audio data throughout training
+initial_ratio: 1      # Start with 1:1 ratio
+final_ratio: 1        # End with 1:1 ratio (no curriculum)
+
+# Datasets
+text_QA_dataset: ""
+TTS_dataset: ""
+TTS_dataset_local: "/scratch/huggingface/emilia-yodas-dacvae_tokenized_merged"  # Set to null to use HuggingFace
+
+# ============================================================================
+# Special Tokens (tiktoken cl100k_base based)
+# ============================================================================
+
+tokeniser_length: 100277  # tiktoken cl100k_base vocab size
+start_of_text: 100278
+end_of_text: 100279
+start_of_speech: 100280
+end_of_speech: 100281
+start_of_human: 100282
+end_of_human: 100283
+start_of_ai: 100284
+end_of_ai: 100285
+pad_token: 100286
+
+# Emotion Tags (100287-100311)
+# <laugh>: 100287, <chuckle>: 100288, <sigh>: 100289, <gasp>: 100290,
+# <cough>: 100291, <clear_throat>: 100292, <sniffle>: 100293, <groan>: 100294,
+# <yawn>: 100295, <cry>: 100296, <sob>: 100297, <scream>: 100298,
+# <whisper>: 100299, <shout>: 100300, <mumble>: 100301, <hum>: 100302,
+# <sing>: 100303, <breath>: 100304, <exhale>: 100305, <inhale>: 100306,
+# <pause>: 100307, <silence>: 100308, <applause>: 100309, <music>: 100310,
+# <noise>: 100311
+
+# ============================================================================
+# Paths and Naming
+# ============================================================================
+
+save_folder: "checkpoints/echodit_1b"
+project_name: "vyvo-echodit-flow-matching"
+run_name: "echodit24-1B"
+
+# ============================================================================
+# Hardware Optimization
+# ============================================================================
+
+use_fsdp: false  # Disabled - auto_wrap breaks embedding layers
+fsdp_config: "auto_wrap"
+mixed_precision: "bf16"
+use_flash_attention: true
+gradient_checkpointing: true   # Saves ~40% VRAM
+dataloader_num_workers: 0
+dataloader_pin_memory: true
+dataloader_drop_last: true
+
+# ============================================================================
+# Validation
+# ============================================================================
+
+do_validation: true
+validation_steps: 5000
+validation_samples: 4
+validation_ode_steps: 32
+validation_cfg_scale: 2.0
+validation_solver: "euler"
+
+# ============================================================================
+# Optimizer & Scheduler
+# ============================================================================
+
+optimizer: "adamw"
+adam_beta1: 0.9
+adam_beta2: 0.999
+adam_epsilon: 1.0e-8
+lr_scheduler_type: "cosine"
+lr_scheduler_warmup_ratio: 0.1
+
+# ============================================================================
+# Logging
+# ============================================================================
+
+report_to: "wandb"
+logging_dir: "./logs"
+logging_first_step: true
+save_total_limit: 3
+wandb_project: "vyvo-echodit-flow-matching"
+wandb_run_name: "echodacvae-1B-emilia-yodas"
+wandb_log_model: false
+
+# ============================================================================
+# Notes
+# ============================================================================
+# EchoDiT Architecture Features:
+# - Joint attention to text, speaker, and latent contexts
+# - Low-rank AdaLN for efficient conditioning
+# - RMSNorm instead of LayerNorm
+# - RoPE for positional encoding
+# - Gated outputs in attention and MLP
+# - KV caching for efficient inference
+#
+# This is more sophisticated than the basic DiT and should provide:
+# - Better quality (joint attention)
+# - More efficient training (low-rank AdaLN)
+# - Faster inference (KV caching)
+#
+# Expected training time: ~24-30 hours for 3 epochs on 8x A100/H100
+# Memory usage: ~20-30GB per GPU with gradient checkpointing
+# Total parameters: ~1B
