@@ -1,23 +1,20 @@
-import torch
-import torch.nn as nn
-from datasets import load_dataset, load_from_disk
-from transformers import Trainer, TrainingArguments
-from torch.utils.data import DataLoader
-from torch.utils.data.distributed import DistributedSampler
-import torch.distributed as dist
-import yaml
-import wandb
-from huggingface_hub import HfApi, snapshot_download
-import os
 import argparse
-from copy import deepcopy
+import os
 from collections import OrderedDict
 
-from vyvotts.models.flow_matching import create_flow_matching_echodit
-from vyvotts.losses.flow_matching_loss import FlowMatchingLoss
+import torch
+import torch.distributed as dist
+import torch.nn as nn
+import wandb
+import yaml
+from datasets import load_from_disk
+from huggingface_hub import HfApi
+from transformers import Trainer, TrainingArguments
+
+from vyvotts.dacvae import load_dacvae
 from vyvotts.dataset.data_collator import FlowMatchingDataCollator
-from vyvotts.dacvae import DACVAE
-from vyvotts.solvers.ode_solver import ODESolver
+from vyvotts.losses.flow_matching_loss import FlowMatchingLoss
+from vyvotts.models.flow_matching import create_flow_matching_echodit
 
 
 class EMAModel:
@@ -83,14 +80,7 @@ class EchoDiTFineTuner(Trainer):
     - Validation with audio generation
     """
 
-    def __init__(
-        self,
-        config: dict,
-        dacvae=None,
-        ema_model=None,
-        *args,
-        **kwargs
-    ):
+    def __init__(self, config: dict, dacvae=None, ema_model=None, *args, **kwargs):
         super().__init__(*args, **kwargs)
 
         self.config = config
@@ -113,29 +103,6 @@ class EchoDiTFineTuner(Trainer):
         self.repo_id = config["save_folder"]
         self.api = HfApi()
 
-    def get_train_dataloader(self):
-        """Create dataloader for TTS training."""
-        if dist.is_available() and dist.is_initialized():
-            sampler = DistributedSampler(
-                self.train_dataset,
-                num_replicas=dist.get_world_size(),
-                rank=dist.get_rank(),
-                shuffle=True,
-            )
-        else:
-            sampler = None
-
-        return DataLoader(
-            self.train_dataset,
-            batch_size=self.args.per_device_train_batch_size,
-            sampler=sampler,
-            shuffle=(sampler is None),
-            collate_fn=self.data_collator,
-            drop_last=self.args.dataloader_drop_last,
-            num_workers=self.args.dataloader_num_workers,
-            pin_memory=self.args.dataloader_pin_memory,
-        )
-
     def compute_loss(self, model, inputs, return_outputs=False, num_items_in_batch=None):
         """Compute flow matching loss."""
         latents = inputs["latents"]
@@ -145,7 +112,7 @@ class EchoDiTFineTuner(Trainer):
         speaker_latent = inputs.get("speaker_latents", None)
 
         loss = self.flow_loss_fn(
-            self.flow_model,
+            model,
             latents,
             conditioning_ids,
             conditioning_mask,
@@ -155,7 +122,9 @@ class EchoDiTFineTuner(Trainer):
 
         # Update EMA (on all GPUs for parallel training)
         if self.ema_model is not None and self.state.global_step % self.ema_update_every == 0:
-            model_to_update = self.flow_model.module if hasattr(self.flow_model, 'module') else self.flow_model
+            model_to_update = (
+                self.flow_model.module if hasattr(self.flow_model, "module") else self.flow_model
+            )
             self.ema_model.update(model_to_update)
 
         # Log to wandb
@@ -168,7 +137,9 @@ class EchoDiTFineTuner(Trainer):
                 }
 
                 # Count trainable parameters
-                trainable_params = sum(p.numel() for p in self.flow_model.parameters() if p.requires_grad)
+                trainable_params = sum(
+                    p.numel() for p in self.flow_model.parameters() if p.requires_grad
+                )
                 total_params = sum(p.numel() for p in self.flow_model.parameters())
                 log_dict["trainable_ratio"] = trainable_params / total_params
 
@@ -192,7 +163,9 @@ class EchoDiTFineTuner(Trainer):
 
         if not dist.is_initialized() or dist.get_rank() == 0:
             # Get the underlying model
-            model_to_save = self.flow_model.module if hasattr(self.flow_model, 'module') else self.flow_model
+            model_to_save = (
+                self.flow_model.module if hasattr(self.flow_model, "module") else self.flow_model
+            )
 
             # Save main model
             cpu_state_dict = {k: v.cpu() for k, v in model_to_save.state_dict().items()}
@@ -278,7 +251,11 @@ def load_pretrained_checkpoint(model: nn.Module, checkpoint_path: str, strict: b
         raise FileNotFoundError(f"Checkpoint not found: {checkpoint_path}")
 
     print(f"Loading pretrained checkpoint: {checkpoint_path}")
-    state_dict = torch.load(checkpoint_path, map_location="cpu")
+    state_dict = torch.load(
+        checkpoint_path,
+        map_location="cpu",
+        weights_only=True,
+    )
 
     # Handle different checkpoint formats
     if "model_state_dict" in state_dict:
@@ -314,7 +291,7 @@ def main():
     args = parser.parse_args()
 
     # Load config
-    with open(args.config, "r") as f:
+    with open(args.config) as f:
         config = yaml.safe_load(f)
 
     # Initialize distributed training FIRST (before any CUDA operations)
@@ -401,9 +378,9 @@ def main():
 
         # Print model info
         params_flow = flow_model.get_num_params()
-        print(f"\nEchoDiT model parameters:")
+        print("\nEchoDiT model parameters:")
         for k, v in params_flow.items():
-            print(f"  {k}: {v/1e6:.2f}M")
+            print(f"  {k}: {v / 1e6:.2f}M")
 
     # Initialize EMA if enabled (on each GPU for parallel training)
     ema_model = None
@@ -423,11 +400,13 @@ def main():
     if config.get("do_validation", False):
         if is_main:
             print("\nLoading DACVAE for validation...")
-        dacvae = DACVAE.load(config["dacvae_model"])
-        dacvae = dacvae.to(device)
-        dacvae.eval()
-        for param in dacvae.parameters():
-            param.requires_grad = False
+        dacvae = load_dacvae(
+            config["dacvae_model"],
+            backend=config.get("dacvae_backend", "bundled"),
+            device=device,
+            freeze=True,
+            expected_latent_size=config["dacvae_latent_dim"],
+        )
 
     # Load dataset (local prepared dataset only)
     tts_dataset_local = config.get("TTS_dataset_local")
@@ -438,7 +417,8 @@ def main():
     if not os.path.exists(tts_dataset_local):
         raise FileNotFoundError(
             f"Dataset not found: {tts_dataset_local}\n"
-            f"Run: python -m vyvotts.prepare_dataset --source local --input_dir <audio_dir> --output {tts_dataset_local}"
+            "Run: python -m vyvotts.dataset.prepare_dataset "
+            f"--source local --input_dir <audio_dir> --output {tts_dataset_local}"
         )
 
     if is_main:

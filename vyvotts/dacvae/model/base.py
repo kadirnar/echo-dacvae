@@ -3,7 +3,6 @@
 import math
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Union
 
 import numpy as np
 import torch
@@ -68,7 +67,7 @@ class CodecMixin:
         assert isinstance(value, bool)
 
         layers = [
-            l for l in self.modules() if isinstance(l, (nn.Conv1d, nn.ConvTranspose1d))
+            layer for layer in self.modules() if isinstance(layer, (nn.Conv1d, nn.ConvTranspose1d))
         ]
 
         for layer in layers:
@@ -127,7 +126,7 @@ class CodecMixin:
     @torch.no_grad()
     def compress(
         self,
-        audio_path_or_signal: Union[str, Path, AudioSignal],
+        audio_path_or_signal: str | Path | AudioSignal,
         win_duration: float = 1.0,
         verbose: bool = False,
         normalize_db: float = -16,
@@ -183,9 +182,7 @@ class CodecMixin:
 
         nb, nac, nt = audio_signal.audio_data.shape
         audio_signal.audio_data = audio_signal.audio_data.reshape(nb * nac, 1, nt)
-        win_duration = (
-            audio_signal.signal_duration if win_duration is None else win_duration
-        )
+        win_duration = audio_signal.signal_duration if win_duration is None else win_duration
 
         if audio_signal.signal_duration <= win_duration:
             # Unchunked compression (used if signal length < win duration)
@@ -237,7 +234,7 @@ class CodecMixin:
     @torch.no_grad()
     def decompress(
         self,
-        obj: Union[str, Path, DACFile],
+        obj: str | Path | DACFile,
         verbose: bool = False,
     ) -> AudioSignal:
         """Reconstruct audio from a given .dacvae file
@@ -288,9 +285,7 @@ class CodecMixin:
         resample_fn(obj.sample_rate)
         recons = recons[..., : obj.original_length]
         loudness_fn()
-        recons.audio_data = recons.audio_data.reshape(
-            -1, obj.channels, obj.original_length
-        )
+        recons.audio_data = recons.audio_data.reshape(-1, obj.channels, obj.original_length)
 
         self.padding = original_padding
         return recons

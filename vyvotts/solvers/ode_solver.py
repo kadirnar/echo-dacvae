@@ -1,6 +1,7 @@
+from typing import TYPE_CHECKING, Optional
+
 import torch
 import torch.nn as nn
-from typing import Optional, TYPE_CHECKING
 from tqdm import tqdm
 
 if TYPE_CHECKING:
@@ -16,7 +17,6 @@ def temporal_score_rescaling(v: torch.Tensor, k: float = 1.0, sigma: float = 3.0
 
 
 class ODESolver:
-
     @classmethod
     @torch.no_grad()
     def sample(
@@ -28,17 +28,17 @@ class ODESolver:
         solver: str = "euler",
         cfg_scale: float = 2.0,
         cfg_mode: str = "joint",
-        cfg_scale_text: Optional[float] = None,
-        cfg_scale_speaker: Optional[float] = None,
+        cfg_scale_text: float | None = None,
+        cfg_scale_speaker: float | None = None,
         cfg_min_t: float = 0.0,
         cfg_max_t: float = 1.0,
         initial_noise_scale: float = 1.0,
         temporal_rescale_k: float = 1.0,
         temporal_rescale_sigma: float = 3.0,
-        conditioning_mask: Optional[torch.Tensor] = None,
+        conditioning_mask: torch.Tensor | None = None,
         show_progress: bool = False,
-        device: Optional[torch.device] = None,
-        target_latent_std: Optional[float] = None,
+        device: torch.device | None = None,
+        target_latent_std: float | None = None,
         scm_ctx: Optional["SCMContext"] = None,
     ) -> torch.Tensor:
         if device is None:
@@ -85,7 +85,9 @@ class ODESolver:
                         v = model(x, conditioning_ids, t_tensor, conditioning_mask)
                     else:
                         v = model.forward_with_cfg(
-                            x, conditioning_ids, t_tensor,
+                            x,
+                            conditioning_ids,
+                            t_tensor,
                             cfg_scale=cfg_scale,
                             attention_mask=conditioning_mask,
                             speaker_latent=None,
@@ -99,7 +101,9 @@ class ODESolver:
                         scm_ctx.predictor.update(v)
 
                 if temporal_rescale_k != 1.0:
-                    v = temporal_score_rescaling(v, k=temporal_rescale_k, sigma=temporal_rescale_sigma)
+                    v = temporal_score_rescaling(
+                        v, k=temporal_rescale_k, sigma=temporal_rescale_sigma
+                    )
 
                 if scm_ctx is not None:
                     scm_ctx.total_steps += 1
@@ -120,7 +124,9 @@ class ODESolver:
                     v1 = model(x, conditioning_ids, t_tensor, conditioning_mask)
                 else:
                     v1 = model.forward_with_cfg(
-                        x, conditioning_ids, t_tensor,
+                        x,
+                        conditioning_ids,
+                        t_tensor,
                         cfg_scale=cfg_scale,
                         attention_mask=conditioning_mask,
                         speaker_latent=None,
@@ -131,7 +137,9 @@ class ODESolver:
                     )
 
                 if temporal_rescale_k != 1.0:
-                    v1 = temporal_score_rescaling(v1, k=temporal_rescale_k, sigma=temporal_rescale_sigma)
+                    v1 = temporal_score_rescaling(
+                        v1, k=temporal_rescale_k, sigma=temporal_rescale_sigma
+                    )
 
                 x_pred = x + dt * v1
 
@@ -143,7 +151,9 @@ class ODESolver:
                     v2 = model(x_pred, conditioning_ids, t_next_tensor, conditioning_mask)
                 else:
                     v2 = model.forward_with_cfg(
-                        x_pred, conditioning_ids, t_next_tensor,
+                        x_pred,
+                        conditioning_ids,
+                        t_next_tensor,
                         cfg_scale=cfg_scale,
                         attention_mask=conditioning_mask,
                         speaker_latent=None,
@@ -154,7 +164,9 @@ class ODESolver:
                     )
 
                 if temporal_rescale_k != 1.0:
-                    v2 = temporal_score_rescaling(v2, k=temporal_rescale_k, sigma=temporal_rescale_sigma)
+                    v2 = temporal_score_rescaling(
+                        v2, k=temporal_rescale_k, sigma=temporal_rescale_sigma
+                    )
 
                 x = x + dt * (v1 + v2) / 2
 
@@ -172,7 +184,9 @@ class ODESolver:
                         v = model(x_in, conditioning_ids, t_in, conditioning_mask)
                     else:
                         v = model.forward_with_cfg(
-                            x_in, conditioning_ids, t_in,
+                            x_in,
+                            conditioning_ids,
+                            t_in,
                             cfg_scale=cfg_scale,
                             attention_mask=conditioning_mask,
                             speaker_latent=None,
@@ -182,7 +196,9 @@ class ODESolver:
                             step_idx=i,
                         )
                     if temporal_rescale_k != 1.0:
-                        v = temporal_score_rescaling(v, k=temporal_rescale_k, sigma=temporal_rescale_sigma)
+                        v = temporal_score_rescaling(
+                            v, k=temporal_rescale_k, sigma=temporal_rescale_sigma
+                        )
                     return v
 
                 k1 = get_velocity(x, t_tensor)

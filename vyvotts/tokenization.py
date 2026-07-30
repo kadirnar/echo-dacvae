@@ -1,0 +1,111 @@
+"""Shared tokenizer constants and text formatting for Vyvo TTS."""
+
+from __future__ import annotations
+
+import re
+from typing import Protocol
+
+TOKENIZER_NAME = "cl100k_base"
+TOKENIZER_LENGTH = 100277
+
+START_OF_TEXT = TOKENIZER_LENGTH + 1
+END_OF_TEXT = TOKENIZER_LENGTH + 2
+START_OF_SPEECH = TOKENIZER_LENGTH + 3
+END_OF_SPEECH = TOKENIZER_LENGTH + 4
+START_OF_HUMAN = TOKENIZER_LENGTH + 5
+END_OF_HUMAN = TOKENIZER_LENGTH + 6
+START_OF_AI = TOKENIZER_LENGTH + 7
+END_OF_AI = TOKENIZER_LENGTH + 8
+PAD_TOKEN = TOKENIZER_LENGTH + 9
+
+_EMOTION_TAG_NAMES = (
+    "laugh",
+    "chuckle",
+    "sigh",
+    "gasp",
+    "cough",
+    "clear_throat",
+    "sniffle",
+    "groan",
+    "yawn",
+    "cry",
+    "sob",
+    "scream",
+    "whisper",
+    "shout",
+    "mumble",
+    "hum",
+    "sing",
+    "breath",
+    "exhale",
+    "inhale",
+    "pause",
+    "silence",
+    "applause",
+    "music",
+    "noise",
+)
+EMOTION_TAGS = {
+    f"<{name}>": TOKENIZER_LENGTH + 10 + index for index, name in enumerate(_EMOTION_TAG_NAMES)
+}
+TOTAL_VOCAB_SIZE = max(EMOTION_TAGS.values()) + 1
+
+_EMOTION_PATTERN = re.compile(f"({'|'.join(re.escape(tag) for tag in EMOTION_TAGS)})")
+
+
+class TokenEncoder(Protocol):
+    """Small subset of the tiktoken encoder API used by Vyvo."""
+
+    def encode(self, text: str) -> list[int]:
+        """Encode text into token IDs."""
+
+
+def encode_tts_text(
+    text: str,
+    tokenizer: TokenEncoder,
+    *,
+    parse_emotion_tags: bool = True,
+) -> list[int]:
+    """Encode text and wrap it in the token sequence expected by EchoDiT."""
+    if not isinstance(text, str):
+        raise TypeError(f"text must be a string, received {type(text).__name__}")
+
+    if parse_emotion_tags:
+        text_tokens: list[int] = []
+        for part in _EMOTION_PATTERN.split(text):
+            if not part:
+                continue
+            emotion_token = EMOTION_TAGS.get(part)
+            if emotion_token is not None:
+                text_tokens.append(emotion_token)
+            else:
+                text_tokens.extend(tokenizer.encode(part))
+    else:
+        text_tokens = tokenizer.encode(text)
+
+    return [
+        START_OF_HUMAN,
+        *text_tokens,
+        END_OF_HUMAN,
+        START_OF_AI,
+        START_OF_SPEECH,
+    ]
+
+
+__all__ = [
+    "EMOTION_TAGS",
+    "END_OF_AI",
+    "END_OF_HUMAN",
+    "END_OF_SPEECH",
+    "END_OF_TEXT",
+    "PAD_TOKEN",
+    "START_OF_AI",
+    "START_OF_HUMAN",
+    "START_OF_SPEECH",
+    "START_OF_TEXT",
+    "TOKENIZER_LENGTH",
+    "TOKENIZER_NAME",
+    "TOTAL_VOCAB_SIZE",
+    "TokenEncoder",
+    "encode_tts_text",
+]

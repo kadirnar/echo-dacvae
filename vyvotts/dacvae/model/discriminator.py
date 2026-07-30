@@ -3,9 +3,7 @@
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from audiotools import AudioSignal
-from audiotools import ml
-from audiotools import STFTParams
+from audiotools import AudioSignal, STFTParams, ml
 from einops import rearrange
 from torch.nn.utils import weight_norm
 
@@ -39,9 +37,7 @@ class MPD(nn.Module):
                 WNConv2d(1024, 1024, (5, 1), 1, padding=(2, 0)),
             ]
         )
-        self.conv_post = WNConv2d(
-            1024, 1, kernel_size=(3, 1), padding=(1, 0), act=False
-        )
+        self.conv_post = WNConv2d(1024, 1, kernel_size=(3, 1), padding=(1, 0), act=False)
 
     def pad_to_period(self, x):
         t = x.shape[-1]
@@ -88,8 +84,8 @@ class MSD(nn.Module):
 
         fmap = []
 
-        for l in self.convs:
-            x = l(x)
+        for layer in self.convs:
+            x = layer(x)
             fmap.append(x)
         x = self.conv_post(x)
         fmap.append(x)
@@ -136,16 +132,19 @@ class MRD(nn.Module):
         self.bands = bands
 
         ch = 32
-        convs = lambda: nn.ModuleList(
-            [
-                WNConv2d(2, ch, (3, 9), (1, 1), padding=(1, 4)),
-                WNConv2d(ch, ch, (3, 9), (1, 2), padding=(1, 4)),
-                WNConv2d(ch, ch, (3, 9), (1, 2), padding=(1, 4)),
-                WNConv2d(ch, ch, (3, 9), (1, 2), padding=(1, 4)),
-                WNConv2d(ch, ch, (3, 3), (1, 1), padding=(1, 1)),
-            ]
-        )
-        self.band_convs = nn.ModuleList([convs() for _ in range(len(self.bands))])
+
+        def make_convs():
+            return nn.ModuleList(
+                [
+                    WNConv2d(2, ch, (3, 9), (1, 1), padding=(1, 4)),
+                    WNConv2d(ch, ch, (3, 9), (1, 2), padding=(1, 4)),
+                    WNConv2d(ch, ch, (3, 9), (1, 2), padding=(1, 4)),
+                    WNConv2d(ch, ch, (3, 9), (1, 2), padding=(1, 4)),
+                    WNConv2d(ch, ch, (3, 3), (1, 1), padding=(1, 1)),
+                ]
+            )
+
+        self.band_convs = nn.ModuleList([make_convs() for _ in range(len(self.bands))])
         self.conv_post = WNConv2d(ch, 1, (3, 3), (1, 1), padding=(1, 1), act=False)
 
     def spectrogram(self, x):

@@ -1,38 +1,27 @@
-# Copyright (c) Meta Platforms, Inc. and affiliates. All Rights Reserved\n
+"""Inspect the DACVAE backend available to Vyvo Turbo."""
 
-import sys
+import argparse
 
-import argbind
-
-from dacvae.utils import download
-from dacvae.utils.decode import decode
-from dacvae.utils.encode import encode
-
-STAGES = ["encode", "decode", "download"]
+from .loader import DACVAE_BACKENDS, get_dacvae_class, resolve_dacvae_backend
 
 
-def run(stage: str):
-    """Run stages.
+def main() -> None:
+    parser = argparse.ArgumentParser(
+        description="Check which DACVAE implementation Vyvo Turbo will use."
+    )
+    parser.add_argument(
+        "--backend",
+        choices=DACVAE_BACKENDS,
+        default="auto",
+        help="DACVAE backend to inspect (default: auto).",
+    )
+    args = parser.parse_args()
 
-    Parameters
-    ----------
-    stage : str
-        Stage to run
-    """
-    if stage not in STAGES:
-        raise ValueError(f"Unknown command: {stage}. Allowed commands are {STAGES}")
-    stage_fn = globals()[stage]
-
-    if stage == "download":
-        stage_fn()
-        return
-
-    stage_fn()
+    backend = resolve_dacvae_backend(args.backend)
+    dacvae_class = get_dacvae_class(backend)
+    print(f"backend={backend}")
+    print(f"class={dacvae_class.__module__}.{dacvae_class.__name__}")
 
 
 if __name__ == "__main__":
-    group = sys.argv.pop(1)
-    args = argbind.parse_args(group=group)
-
-    with argbind.scope(args):
-        run(group)
+    main()

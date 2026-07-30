@@ -1,20 +1,19 @@
 # Copyright (c) Meta Platforms, Inc. and affiliates. All Rights Reserved\n
 
 import math
-from typing import List, Optional
-from typing import Union
+import os
 
 import numpy as np
-import os
 import torch
 from audiotools.ml import BaseModel
+from huggingface_hub import hf_hub_download
 from torch import nn
 
-from .base import CodecMixin
+from ..nn.bottleneck import VAEBottleneck
 from ..nn.layers import MsgProcessor, NormConv1d, NormConvTranspose1d, Snake1d, activation
 from ..nn.quantize import ResidualVectorQuantize
-from ..nn.bottleneck import VAEBottleneck
-from huggingface_hub import hf_hub_download
+from .base import CodecMixin
+
 
 def init_weights(m):
     if isinstance(m, nn.Conv1d):
@@ -163,11 +162,11 @@ class DecoderBlock(nn.Module):
         output_dim: int = 8,
         stride: int = 1,
         stride_wm: int = 1,
-        acts: Optional[List[str]] = None,
-        pad_modes: Optional[List[str]] = None,
-        norms: Optional[List[str]] = None,
+        acts: list[str] | None = None,
+        pad_modes: list[str] | None = None,
+        norms: list[str] | None = None,
         downsampling_factor: int = 3,
-        last_kernel_size: Optional[int] = None,
+        last_kernel_size: int | None = None,
     ):
         super().__init__()
 
@@ -206,21 +205,84 @@ class DecoderBlock(nn.Module):
             ]
 
         layers += [
-            ResidualUnit(output_dim, dilation=1, act="Snake", compress=1, causal=False, pad_mode="none", norm="weight_norm", true_skip=False),
-            ResidualUnit(output_dim, dilation=3, act="Snake", compress=1, causal=False, pad_mode="none", norm="weight_norm", true_skip=False),
-            ResidualUnit(output_dim // downsampling_factor, kernel=3, act="ELU", compress=2, causal=True, pad_mode="auto", norm="none", true_skip=True),
-            ResidualUnit(output_dim // downsampling_factor, kernel=3, act="ELU", compress=2, causal=True, pad_mode="auto", norm="none", true_skip=True),
-            ResidualUnit(output_dim, dilation=9, act="Snake", compress=1, causal=False, pad_mode="none", norm="weight_norm", true_skip=False),
+            ResidualUnit(
+                output_dim,
+                dilation=1,
+                act="Snake",
+                compress=1,
+                causal=False,
+                pad_mode="none",
+                norm="weight_norm",
+                true_skip=False,
+            ),
+            ResidualUnit(
+                output_dim,
+                dilation=3,
+                act="Snake",
+                compress=1,
+                causal=False,
+                pad_mode="none",
+                norm="weight_norm",
+                true_skip=False,
+            ),
+            ResidualUnit(
+                output_dim // downsampling_factor,
+                kernel=3,
+                act="ELU",
+                compress=2,
+                causal=True,
+                pad_mode="auto",
+                norm="none",
+                true_skip=True,
+            ),
+            ResidualUnit(
+                output_dim // downsampling_factor,
+                kernel=3,
+                act="ELU",
+                compress=2,
+                causal=True,
+                pad_mode="auto",
+                norm="none",
+                true_skip=True,
+            ),
+            ResidualUnit(
+                output_dim,
+                dilation=9,
+                act="Snake",
+                compress=1,
+                causal=False,
+                pad_mode="none",
+                norm="weight_norm",
+                true_skip=False,
+            ),
         ]
 
         if last_kernel_size is not None:
-            layers += [ResidualUnit(output_dim, kernel=last_kernel_size, act="Snake", pad_mode="none", norm="weight_norm", causal=False, true_skip=True)]
+            layers += [
+                ResidualUnit(
+                    output_dim,
+                    kernel=last_kernel_size,
+                    act="Snake",
+                    pad_mode="none",
+                    norm="weight_norm",
+                    causal=False,
+                    true_skip=True,
+                )
+            ]
         else:
             layers += [nn.Identity()]
 
         layers += [
             nn.ELU(alpha=1.0),
-            NormConv1d(conv_out_dim, conv_in_dim, kernel_size=2 * stride_wm, stride=stride_wm, causal=True, pad_mode="auto", norm="none"),
+            NormConv1d(
+                conv_out_dim,
+                conv_in_dim,
+                kernel_size=2 * stride_wm,
+                stride=stride_wm,
+                causal=True,
+                pad_mode="auto",
+                norm="none",
+            ),
         ]
 
         self.block = nn.ModuleList(layers)
@@ -228,22 +290,34 @@ class DecoderBlock(nn.Module):
 
     def forward(self, x):
         layer_cnt = len(self.block)
-        chunks = [self.block[i:i + self._chunk_size] for i in range(0, layer_cnt, self._chunk_size)]
-        group = [layer for j, chunk in enumerate(chunks) if j % self._chunk_size == 0 for layer in chunk]
+        chunks = [
+            self.block[i : i + self._chunk_size] for i in range(0, layer_cnt, self._chunk_size)
+        ]
+        group = [
+            layer for j, chunk in enumerate(chunks) if j % self._chunk_size == 0 for layer in chunk
+        ]
         group = nn.Sequential(*group)
         return group(x)
 
     def upsample_group(self):
         layer_cnt = len(self.block)
-        chunks = [self.block[i:i + self._chunk_size] for i in range(0, layer_cnt, self._chunk_size)]
-        group = [layer for j, chunk in enumerate(chunks) if j % self._chunk_size != 0 for layer in chunk]
-        return nn.Sequential(*group[(len(group) // 2):])
+        chunks = [
+            self.block[i : i + self._chunk_size] for i in range(0, layer_cnt, self._chunk_size)
+        ]
+        group = [
+            layer for j, chunk in enumerate(chunks) if j % self._chunk_size != 0 for layer in chunk
+        ]
+        return nn.Sequential(*group[(len(group) // 2) :])
 
     def downsample_group(self):
         layer_cnt = len(self.block)
-        chunks = [self.block[i:i + self._chunk_size] for i in range(0, layer_cnt, self._chunk_size)]
-        group = [layer for j, chunk in enumerate(chunks) if j % self._chunk_size != 0 for layer in chunk]
-        return nn.Sequential(*group[:(len(group) // 2)])
+        chunks = [
+            self.block[i : i + self._chunk_size] for i in range(0, layer_cnt, self._chunk_size)
+        ]
+        group = [
+            layer for j, chunk in enumerate(chunks) if j % self._chunk_size != 0 for layer in chunk
+        ]
+        return nn.Sequential(*group[: (len(group) // 2)])
 
 
 default_wm_encoder_kwargs = {
@@ -260,10 +334,10 @@ class WatermarkEncoderBlock(nn.Module):
         out_dim: int = 128,
         wm_channels: int = 32,
         hidden: int = 512,
-        lstm_layers: Optional[int] = None,
-        acts: Optional[List[str]] = None,
-        pad_modes: Optional[List[str]] = None,
-        norms: Optional[List[str]] = None,
+        lstm_layers: int | None = None,
+        acts: list[str] | None = None,
+        pad_modes: list[str] | None = None,
+        norms: list[str] | None = None,
     ):
         super().__init__()
 
@@ -335,7 +409,6 @@ class WatermarkEncoderBlock(nn.Module):
         return self.post(x)
 
 
-
 class WatermarkDecoderBlock(nn.Module):
     def __init__(
         self,
@@ -343,7 +416,7 @@ class WatermarkDecoderBlock(nn.Module):
         out_dim: int = 1,
         channels: int = 32,
         hidden: int = 512,
-        lstm_layers: Optional[int] = None,
+        lstm_layers: int | None = None,
     ):
         super().__init__()
 
@@ -390,13 +463,17 @@ class Watermarker(nn.Module):
         channels: int = 32,
         hidden: int = 512,
         nbits: int = 16,
-        lstm_layers: Optional[int] = None,
+        lstm_layers: int | None = None,
     ):
         super().__init__()
 
-        self.encoder_block = WatermarkEncoderBlock(dim, d_latent, channels, hidden=hidden, lstm_layers=lstm_layers)
+        self.encoder_block = WatermarkEncoderBlock(
+            dim, d_latent, channels, hidden=hidden, lstm_layers=lstm_layers
+        )
         self.msg_processor = MsgProcessor(nbits, d_latent)
-        self.decoder_block = WatermarkDecoderBlock(d_latent, d_out, channels, hidden=hidden, lstm_layers=lstm_layers)
+        self.decoder_block = WatermarkDecoderBlock(
+            d_latent, d_out, channels, hidden=hidden, lstm_layers=lstm_layers
+        )
 
     def random_message(self, bsz: int):
         if self.msg_processor is not None:
@@ -440,18 +517,23 @@ class Decoder(nn.Module):
 
         # Add watermarking
         self.wm_model = Watermarker(
-            output_dim, d_out, d_wm_out, wm_channels, hidden=512, nbits=nbits, lstm_layers=2,  # type: ignore
+            output_dim,
+            d_out,
+            d_wm_out,
+            wm_channels,
+            hidden=512,
+            nbits=nbits,
+            lstm_layers=2,  # type: ignore
         )
         self.alpha = wm_channels / d_wm_out
         self.blending = blending
 
-    def forward(self, x, message: Optional[torch.Tensor] = None):
+    def forward(self, x, message: torch.Tensor | None = None):
         for layer in self.model:
             x = layer(x)
         return self.watermark(x, message)
 
-
-    def watermark(self, x, message: Optional[torch.Tensor] = None):
+    def watermark(self, x, message: torch.Tensor | None = None):
         if self.alpha == 0.0:
             return x
         h = self.wm_model.encoder_block(x)
@@ -483,14 +565,14 @@ class DAC(BaseModel, CodecMixin):
     def __init__(
         self,
         encoder_dim: int = 64,
-        encoder_rates: List[int] = [2, 4, 8, 8],
-        latent_dim: Optional[int] = None,
+        encoder_rates: list[int] = [2, 4, 8, 8],
+        latent_dim: int | None = None,
         decoder_dim: int = 1536,
-        decoder_rates: List[int] = [8, 8, 4, 2],
-        wm_rates: Optional[List[int]] = None,
+        decoder_rates: list[int] = [8, 8, 4, 2],
+        wm_rates: list[int] | None = None,
         n_codebooks: int = 9,
         codebook_size: int = 1024,
-        codebook_dim: Union[int, list] = 8,
+        codebook_dim: int | list = 8,
         quantizer_dropout: bool = False,
         sample_rate: int = 44100,
     ):
@@ -550,7 +632,7 @@ class DAC(BaseModel, CodecMixin):
     def encode(
         self,
         audio_data: torch.Tensor,
-        n_quantizers: Optional[int] = None,
+        n_quantizers: int | None = None,
     ):
         """Encode given audio data and return quantized latent codes
 
@@ -582,13 +664,11 @@ class DAC(BaseModel, CodecMixin):
                 Number of samples in input audio
         """
         z = self.encoder(audio_data)
-        z, codes, latents, commitment_loss, codebook_loss = self.quantizer(
-            z, n_quantizers
-        )
+        z, codes, latents, commitment_loss, codebook_loss = self.quantizer(z, n_quantizers)
 
         return z, codes, latents, commitment_loss, codebook_loss
 
-    def decode(self, z: torch.Tensor, message: Optional[torch.Tensor] = None):
+    def decode(self, z: torch.Tensor, message: torch.Tensor | None = None):
         """Decode given latent codes and return audio data
 
         Parameters
@@ -612,8 +692,8 @@ class DAC(BaseModel, CodecMixin):
     def forward(
         self,
         audio_data: torch.Tensor,
-        sample_rate: Optional[int] = None,
-        n_quantizers: Optional[int] = None,
+        sample_rate: int | None = None,
+        n_quantizers: int | None = None,
     ):
         """Model forward pass
 
@@ -651,9 +731,7 @@ class DAC(BaseModel, CodecMixin):
         """
         length = audio_data.shape[-1]
         audio_data = self.preprocess(audio_data, sample_rate)
-        z, codes, latents, commitment_loss, codebook_loss = self.encode(
-            audio_data, n_quantizers
-        )
+        z, codes, latents, commitment_loss, codebook_loss = self.encode(audio_data, n_quantizers)
 
         x = self.decode(z)
         return {
@@ -670,13 +748,13 @@ class DACVAE(DAC):
     def __init__(
         self,
         encoder_dim: int = 64,
-        encoder_rates: List[int] = [2, 4, 8, 8],
-        latent_dim: Optional[int] = None,
+        encoder_rates: list[int] = [2, 4, 8, 8],
+        latent_dim: int | None = None,
         decoder_dim: int = 1536,
-        decoder_rates: List[int] = [8, 8, 4, 2],
+        decoder_rates: list[int] = [8, 8, 4, 2],
         n_codebooks: int = 9,
         codebook_size: int = 1024,
-        codebook_dim: Union[int, list] = 8,
+        codebook_dim: int | list = 8,
         quantizer_dropout: bool = False,
         sample_rate: int = 44100,
     ):

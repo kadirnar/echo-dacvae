@@ -1,8 +1,6 @@
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from typing import Optional
-import math
 
 
 def sample_logit_normal(
@@ -136,9 +134,9 @@ class FlowMatchingLoss(nn.Module):
         model: nn.Module,
         latents: torch.Tensor,  # [B, D, T] target latents
         conditioning_ids: torch.Tensor,  # [B, L] text token IDs
-        conditioning_mask: Optional[torch.Tensor] = None,  # [B, L]
-        latent_mask: Optional[torch.Tensor] = None,  # [B, T]
-        speaker_latent: Optional[torch.Tensor] = None,  # [B, D, T_speaker]
+        conditioning_mask: torch.Tensor | None = None,  # [B, L]
+        latent_mask: torch.Tensor | None = None,  # [B, T]
+        speaker_latent: torch.Tensor | None = None,  # [B, D, T_speaker]
     ) -> torch.Tensor:
         """
         Compute flow matching loss.
@@ -162,13 +160,15 @@ class FlowMatchingLoss(nn.Module):
             t = torch.rand(B, device=device)
         elif self.timestep_distribution == "logit_normal":
             t = sample_logit_normal(
-                B, device,
+                B,
+                device,
                 loc=self.logit_normal_loc,
                 scale=self.logit_normal_scale,
             )
         elif self.timestep_distribution == "stratified_logit_normal":
             t = sample_stratified_logit_normal(
-                B, device,
+                B,
+                device,
                 loc=self.logit_normal_loc,
                 scale=self.logit_normal_scale,
                 num_strata=self.num_strata,
@@ -199,6 +199,15 @@ class FlowMatchingLoss(nn.Module):
         # Compute MSE loss
         loss = F.mse_loss(v_pred, v_target, reduction="none")
 
+        # Weight each latent position before reducing to a scalar.
+        if self.velocity_weighted:
+            velocity_norm = torch.linalg.vector_norm(
+                v_target,
+                dim=1,
+                keepdim=True,
+            )
+            loss = loss * velocity_norm
+
         # Apply latent mask if provided
         if latent_mask is not None:
             # Expand mask to match latent dimensions [B, T] -> [B, D, T]
@@ -208,10 +217,5 @@ class FlowMatchingLoss(nn.Module):
             loss = loss.sum() / mask.sum().clamp(min=1.0)
         else:
             loss = loss.mean()
-
-        # Optional velocity weighting
-        if self.velocity_weighted:
-            velocity_norm = torch.norm(v_target, dim=1, keepdim=True)
-            loss = loss * velocity_norm
 
         return loss

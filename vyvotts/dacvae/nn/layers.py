@@ -51,6 +51,7 @@ def apply_parametrization_norm(module: nn.Module, norm: str = "none"):
     else:
         return module
 
+
 class NormConv1d(nn.Conv1d):
     """1D Causal Convolution with padding"""
 
@@ -64,7 +65,7 @@ class NormConv1d(nn.Conv1d):
         norm: str = "weight_norm",  # Normalization method, value: "none", "weight_norm", "spectral_norm"
         causal: bool = False,
         pad_mode: str = "none",  # Padding mode, value: "none", "auto"
-        **kwargs
+        **kwargs,
     ):
         if pad_mode == "none":
             pad = (kernel_size - stride) * dilation // 2
@@ -78,7 +79,7 @@ class NormConv1d(nn.Conv1d):
             stride=stride,
             padding=pad,
             dilation=dilation,
-            **kwargs
+            **kwargs,
         )
 
         apply_parametrization_norm(self, norm)
@@ -96,7 +97,7 @@ class NormConv1d(nn.Conv1d):
         stride = self.stride if isinstance(self.stride, int) else self.stride[0]
 
         effective_kernel_size = (kernel_size - 1) * dilation + 1
-        padding_total = (effective_kernel_size - stride)
+        padding_total = effective_kernel_size - stride
         n_frames = (length - effective_kernel_size + padding_total) / stride + 1
         ideal_length = (math.ceil(n_frames) - 1) * stride + (kernel_size - padding_total)
         extra_padding = ideal_length - length
@@ -114,6 +115,7 @@ class NormConv1d(nn.Conv1d):
         x = self.pad(x)
         return super().forward(x)
 
+
 class NormConvTranspose1d(nn.ConvTranspose1d):
     """1D Transposed Convolution with padding"""
 
@@ -127,7 +129,7 @@ class NormConvTranspose1d(nn.ConvTranspose1d):
         norm: str = "weight_norm",  # Normalization method, value: "none", "weight_norm", "spectral_norm"
         causal: bool = False,
         pad_mode: str = "none",  # Padding mode, value: "none", "auto"
-        **kwargs
+        **kwargs,
     ):
         if pad_mode == "none":
             padding = (stride + 1) // 2
@@ -144,7 +146,7 @@ class NormConvTranspose1d(nn.ConvTranspose1d):
             dilation=dilation,
             padding=padding,
             output_padding=output_padding,
-            **kwargs
+            **kwargs,
         )
 
         self = apply_parametrization_norm(self, norm)
@@ -205,8 +207,6 @@ class MsgProcessor(torch.nn.Module):
         indices = (indices + msg).long()
         msg_aux = self.msg_processor(indices)  # b x k -> b x k x h
         msg_aux = msg_aux.sum(dim=-2)  # b x k x h -> b x h
-        msg_aux = msg_aux.unsqueeze(-1).repeat(
-            1, 1, hidden.shape[2]
-        )  # b x h -> b x h x t/f
+        msg_aux = msg_aux.unsqueeze(-1).repeat(1, 1, hidden.shape[2])  # b x h -> b x h x t/f
         hidden = hidden + msg_aux  # -> b x h x t/f
         return hidden

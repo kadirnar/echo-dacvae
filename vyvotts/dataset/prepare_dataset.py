@@ -1,17 +1,18 @@
+import argparse
+import csv
+import os
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import tiktoken
 import torch
 import torchaudio
-import tiktoken
-import numpy as np
-from datasets import Dataset, load_dataset, Audio
+from datasets import Audio, Dataset, load_dataset
 from tqdm import tqdm
-import argparse
-import os
-import json
-import csv
-from pathlib import Path
-from typing import Optional, List, Dict, Any
 
-from vyvotts.dacvae import DACVAE
+from vyvotts.dacvae import DACVAE_BACKENDS, load_dacvae
+from vyvotts.tokenization import encode_tts_text
 
 
 class DatasetPreparer:
@@ -24,37 +25,31 @@ class DatasetPreparer:
     def __init__(
         self,
         dacvae_model: str = "facebook/dacvae-watermarked",
+        dacvae_backend: str = "bundled",
         device: str = "cuda",
-        target_sample_rate: int = 44100,
+        target_sample_rate: int | None = None,
         max_duration: float = 30.0,  # Max audio duration in seconds
-        min_duration: float = 0.5,   # Min audio duration in seconds
+        min_duration: float = 0.5,  # Min audio duration in seconds
     ):
         self.device = torch.device(device if torch.cuda.is_available() else "cpu")
-        self.target_sample_rate = target_sample_rate
         self.max_duration = max_duration
         self.min_duration = min_duration
 
-        # Load DACVAE
-        print(f"Loading DACVAE: {dacvae_model}")
-        self.dacvae = DACVAE.load(dacvae_model)
-        self.dacvae.to(self.device)
-        self.dacvae.eval()
+        self.dacvae = load_dacvae(
+            dacvae_model,
+            backend=dacvae_backend,
+            device=self.device,
+        )
+        self.target_sample_rate = target_sample_rate or self.dacvae.sample_rate
 
         # Load tokenizer
         print("Loading tokenizer: tiktoken cl100k_base")
         self.tokenizer = tiktoken.get_encoding("cl100k_base")
 
-        # Special tokens (must match training config)
-        self.tokeniser_length = 100277
-        self.start_of_human = self.tokeniser_length + 5   # 100282
-        self.end_of_human = self.tokeniser_length + 6     # 100283
-        self.start_of_ai = self.tokeniser_length + 7      # 100284
-        self.start_of_speech = self.tokeniser_length + 3  # 100280
-
         print(f"Ready on {self.device}")
 
     @torch.no_grad()
-    def encode_audio(self, audio_path: str) -> Optional[np.ndarray]:
+    def encode_audio(self, audio_path: str) -> np.ndarray | None:
         """
         Encode audio file to DACVAE latents.
 
@@ -75,8 +70,7 @@ class DatasetPreparer:
             # Resample if needed
             if sample_rate != self.target_sample_rate:
                 resampler = torchaudio.transforms.Resample(
-                    orig_freq=sample_rate,
-                    new_freq=self.target_sample_rate
+                    orig_freq=sample_rate, new_freq=self.target_sample_rate
                 )
                 waveform = resampler(waveform)
 
@@ -101,7 +95,11 @@ class DatasetPreparer:
             return None
 
     @torch.no_grad()
-    def encode_audio_array(self, audio_array: np.ndarray, sample_rate: int) -> Optional[np.ndarray]:
+    def encode_audio_array(
+        self,
+        audio_array: np.ndarray,
+        sample_rate: int,
+    ) -> np.ndarray | None:
         """
         Encode audio array to DACVAE latents.
 
@@ -124,8 +122,7 @@ class DatasetPreparer:
             # Resample if needed
             if sample_rate != self.target_sample_rate:
                 resampler = torchaudio.transforms.Resample(
-                    orig_freq=sample_rate,
-                    new_freq=self.target_sample_rate
+                    orig_freq=sample_rate, new_freq=self.target_sample_rate
                 )
                 waveform = resampler(waveform)
 
@@ -144,7 +141,7 @@ class DatasetPreparer:
             print(f"Error encoding audio array: {e}")
             return None
 
-    def tokenize_text(self, text: str) -> List[int]:
+    def tokenize_text(self, text: str) -> list[int]:
         """
         Tokenize text with special tokens for TTS.
 
@@ -154,30 +151,15 @@ class DatasetPreparer:
         Returns:
             List of token IDs
         """
-        # Clean text
-        text = text.strip()
-
-        # Tokenize
-        tokens = self.tokenizer.encode(text)
-
-        # Add special tokens
-        conditioning_ids = (
-            [self.start_of_human]
-            + tokens
-            + [self.end_of_human]
-            + [self.start_of_ai]
-            + [self.start_of_speech]
-        )
-
-        return conditioning_ids
+        return encode_tts_text(text.strip(), self.tokenizer)
 
     def process_sample(
         self,
-        audio_path: Optional[str] = None,
-        audio_array: Optional[np.ndarray] = None,
-        sample_rate: Optional[int] = None,
+        audio_path: str | None = None,
+        audio_array: np.ndarray | None = None,
+        sample_rate: int | None = None,
         text: str = "",
-    ) -> Optional[Dict[str, Any]]:
+    ) -> dict[str, Any] | None:
         """
         Process a single sample.
 
@@ -193,7 +175,7 @@ class DatasetPreparer:
         # Encode audio
         if audio_path is not None:
             latents = self.encode_audio(audio_path)
-        elif audio_array is not None:
+        elif audio_array is not None and sample_rate is not None:
             latents = self.encode_audio_array(audio_array, sample_rate)
         else:
             return None
@@ -216,8 +198,10 @@ def prepare_from_hf_dataset(
     audio_column: str = "audio",
     text_column: str = "text",
     split: str = "train",
-    max_samples: Optional[int] = None,
+    max_samples: int | None = None,
     device: str = "cuda",
+    dacvae_model: str = "facebook/dacvae-watermarked",
+    dacvae_backend: str = "bundled",
 ):
     """
     Prepare dataset from HuggingFace.
@@ -234,11 +218,18 @@ def prepare_from_hf_dataset(
     print(f"\nLoading dataset: {dataset_name}")
     ds = load_dataset(dataset_name, split=split)
 
+    preparer = DatasetPreparer(
+        dacvae_model=dacvae_model,
+        dacvae_backend=dacvae_backend,
+        device=device,
+    )
+
     # Cast audio column
     if audio_column in ds.column_names:
-        ds = ds.cast_column(audio_column, Audio(sampling_rate=44100))
-
-    preparer = DatasetPreparer(device=device)
+        ds = ds.cast_column(
+            audio_column,
+            Audio(sampling_rate=preparer.target_sample_rate),
+        )
 
     processed_samples = []
     total = min(len(ds), max_samples) if max_samples else len(ds)
@@ -270,8 +261,10 @@ def prepare_from_local_folder(
     input_dir: str,
     output_dir: str,
     transcript_file: str = "transcripts.txt",
-    audio_extensions: List[str] = [".wav", ".mp3", ".flac", ".ogg"],
+    audio_extensions: list[str] | None = None,
     device: str = "cuda",
+    dacvae_model: str = "facebook/dacvae-watermarked",
+    dacvae_backend: str = "bundled",
 ):
     """
     Prepare dataset from local folder.
@@ -291,11 +284,12 @@ def prepare_from_local_folder(
     """
     input_path = Path(input_dir)
     transcript_path = input_path / transcript_file
+    audio_extensions = audio_extensions or [".wav", ".mp3", ".flac", ".ogg"]
 
     # Load transcripts
     transcripts = {}
     if transcript_path.exists():
-        with open(transcript_path, "r", encoding="utf-8") as f:
+        with open(transcript_path, encoding="utf-8") as f:
             for line in f:
                 line = line.strip()
                 if "|" in line:
@@ -308,7 +302,7 @@ def prepare_from_local_folder(
             if audio_file.suffix.lower() in audio_extensions:
                 txt_file = audio_file.with_suffix(".txt")
                 if txt_file.exists():
-                    with open(txt_file, "r", encoding="utf-8") as f:
+                    with open(txt_file, encoding="utf-8") as f:
                         transcripts[audio_file.name] = f.read().strip()
 
     if not transcripts:
@@ -316,7 +310,11 @@ def prepare_from_local_folder(
 
     print(f"Found {len(transcripts)} transcripts")
 
-    preparer = DatasetPreparer(device=device)
+    preparer = DatasetPreparer(
+        dacvae_model=dacvae_model,
+        dacvae_backend=dacvae_backend,
+        device=device,
+    )
 
     processed_samples = []
     for filename, text in tqdm(transcripts.items()):
@@ -348,8 +346,10 @@ def prepare_from_csv(
     output_dir: str,
     audio_column: str = "audio_path",
     text_column: str = "text",
-    base_dir: Optional[str] = None,
+    base_dir: str | None = None,
     device: str = "cuda",
+    dacvae_model: str = "facebook/dacvae-watermarked",
+    dacvae_backend: str = "bundled",
 ):
     """
     Prepare dataset from CSV file.
@@ -367,17 +367,23 @@ def prepare_from_csv(
         device: Device to use
     """
     samples = []
-    with open(input_file, "r", encoding="utf-8") as f:
+    with open(input_file, encoding="utf-8") as f:
         reader = csv.DictReader(f)
         for row in reader:
-            samples.append({
-                "audio_path": row[audio_column],
-                "text": row[text_column],
-            })
+            samples.append(
+                {
+                    "audio_path": row[audio_column],
+                    "text": row[text_column],
+                }
+            )
 
     print(f"Found {len(samples)} samples in CSV")
 
-    preparer = DatasetPreparer(device=device)
+    preparer = DatasetPreparer(
+        dacvae_model=dacvae_model,
+        dacvae_backend=dacvae_backend,
+        device=device,
+    )
 
     processed_samples = []
     for sample in tqdm(samples):
@@ -396,7 +402,7 @@ def prepare_from_csv(
     save_dataset(processed_samples, output_dir)
 
 
-def save_dataset(samples: List[Dict], output_dir: str):
+def save_dataset(samples: list[dict[str, Any]], output_dir: str):
     """Save processed samples as HuggingFace dataset."""
     os.makedirs(output_dir, exist_ok=True)
 
@@ -424,6 +430,17 @@ def main():
     )
     parser.add_argument("--output", type=str, required=True, help="Output directory")
     parser.add_argument("--device", type=str, default="cuda", help="Device")
+    parser.add_argument(
+        "--dacvae-model",
+        default="facebook/dacvae-watermarked",
+        help="DACVAE checkpoint path or Hugging Face repository ID",
+    )
+    parser.add_argument(
+        "--dacvae-backend",
+        choices=DACVAE_BACKENDS,
+        default="bundled",
+        help="DACVAE implementation to use (default: bundled)",
+    )
 
     # HuggingFace options
     parser.add_argument("--dataset", type=str, help="HuggingFace dataset name")
@@ -453,6 +470,8 @@ def main():
             split=args.split,
             max_samples=args.max_samples,
             device=args.device,
+            dacvae_model=args.dacvae_model,
+            dacvae_backend=args.dacvae_backend,
         )
     elif args.source == "local":
         if not args.input_dir:
@@ -462,6 +481,8 @@ def main():
             output_dir=args.output,
             transcript_file=args.transcript_file,
             device=args.device,
+            dacvae_model=args.dacvae_model,
+            dacvae_backend=args.dacvae_backend,
         )
     elif args.source == "csv":
         if not args.input_file:
@@ -473,6 +494,8 @@ def main():
             text_column=args.text_column,
             base_dir=args.base_dir,
             device=args.device,
+            dacvae_model=args.dacvae_model,
+            dacvae_backend=args.dacvae_backend,
         )
 
 

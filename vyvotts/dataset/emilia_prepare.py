@@ -1,20 +1,27 @@
-import os
-import warnings
 import gc
-import shutil
-import json
 import io
+import json
+import os
+import shutil
+import warnings
+from datetime import timedelta
 
-import torch
-import torch.distributed as dist
 import numpy as np
 import tiktoken
+import torch
+import torch.distributed as dist
 import torchaudio
 import torchaudio.transforms as T
-from datasets import load_dataset, Dataset, concatenate_datasets, load_from_disk
+from datasets import Dataset, concatenate_datasets, load_dataset, load_from_disk
 from tqdm import tqdm
 
-from vyvotts.dacvae import DACVAE
+from vyvotts.dacvae import load_dacvae
+from vyvotts.tokenization import (
+    PAD_TOKEN,
+    START_OF_TEXT,
+    TOKENIZER_LENGTH,
+    encode_tts_text,
+)
 
 # Suppress warnings
 warnings.filterwarnings("ignore", category=UserWarning, module="torchaudio")
@@ -28,54 +35,10 @@ OUTPUT_DIR = "/scratch/huggingface/emilia-dacvae_tokenized"
 LANGUAGE = "EN"  # EN, ZH, DE, FR, JA, KO
 DATASET_TYPE = "Emilia"  # Emilia or Emilia-YODAS
 DACVAE_MODEL = "facebook/dacvae-watermarked"
+DACVAE_BACKEND = "bundled"
 BATCH_SIZE = 1000
 MAX_SAMPLES = None  # Set to a number to limit samples, None for all
 # =============================================================================
-
-
-# Tokenization constants
-TOKENIZER_LENGTH = 100277  # tiktoken cl100k_base vocab size
-START_OF_TEXT = TOKENIZER_LENGTH + 1
-END_OF_TEXT = TOKENIZER_LENGTH + 2
-START_OF_SPEECH = TOKENIZER_LENGTH + 3
-END_OF_SPEECH = TOKENIZER_LENGTH + 4
-START_OF_HUMAN = TOKENIZER_LENGTH + 5
-END_OF_HUMAN = TOKENIZER_LENGTH + 6
-START_OF_AI = TOKENIZER_LENGTH + 7
-END_OF_AI = TOKENIZER_LENGTH + 8
-PAD_TOKEN = TOKENIZER_LENGTH + 9
-
-# Emotion/Expression Tags (for fine-tuning expressive TTS)
-EMOTION_TAGS = {
-    "<laugh>": TOKENIZER_LENGTH + 10,
-    "<chuckle>": TOKENIZER_LENGTH + 11,
-    "<sigh>": TOKENIZER_LENGTH + 12,
-    "<gasp>": TOKENIZER_LENGTH + 13,
-    "<cough>": TOKENIZER_LENGTH + 14,
-    "<clear_throat>": TOKENIZER_LENGTH + 15,
-    "<sniffle>": TOKENIZER_LENGTH + 16,
-    "<groan>": TOKENIZER_LENGTH + 17,
-    "<yawn>": TOKENIZER_LENGTH + 18,
-    "<cry>": TOKENIZER_LENGTH + 19,
-    "<sob>": TOKENIZER_LENGTH + 20,
-    "<scream>": TOKENIZER_LENGTH + 21,
-    "<whisper>": TOKENIZER_LENGTH + 22,
-    "<shout>": TOKENIZER_LENGTH + 23,
-    "<mumble>": TOKENIZER_LENGTH + 24,
-    "<hum>": TOKENIZER_LENGTH + 25,
-    "<sing>": TOKENIZER_LENGTH + 26,
-    "<breath>": TOKENIZER_LENGTH + 27,
-    "<exhale>": TOKENIZER_LENGTH + 28,
-    "<inhale>": TOKENIZER_LENGTH + 29,
-    "<pause>": TOKENIZER_LENGTH + 30,
-    "<silence>": TOKENIZER_LENGTH + 31,
-    "<applause>": TOKENIZER_LENGTH + 32,
-    "<music>": TOKENIZER_LENGTH + 33,
-    "<noise>": TOKENIZER_LENGTH + 34,
-}
-
-# Total vocab size including all special tokens
-TOTAL_VOCAB_SIZE = TOKENIZER_LENGTH + 35  # Base + 10 special + 25 emotion tags
 
 
 def setup_distributed():
@@ -89,7 +52,7 @@ def setup_distributed():
         torch.cuda.set_device(local_rank)
         dist.init_process_group(
             backend="nccl",
-            timeout=torch.distributed.timedelta(hours=2)
+            timeout=timedelta(hours=2),
         )
 
         return local_rank, world_size, True
@@ -106,13 +69,19 @@ def cleanup_distributed():
 class EmiliaPreparer:
     """Prepares Emilia dataset for VyvoTTS training."""
 
-    def __init__(self, dacvae_model: str, device: str):
+    def __init__(
+        self,
+        dacvae_model: str,
+        device: str,
+        dacvae_backend: str = "bundled",
+    ):
         self.device = device
 
-        print(f"Loading DACVAE: {dacvae_model}")
-        self.dacvae = DACVAE.load(dacvae_model)
-        self.dacvae = self.dacvae.to(device)
-        self.dacvae.eval()
+        self.dacvae = load_dacvae(
+            dacvae_model,
+            backend=dacvae_backend,
+            device=device,
+        )
         self.sample_rate = self.dacvae.sample_rate
 
         self.tokenizer = tiktoken.get_encoding("cl100k_base")
@@ -143,35 +112,7 @@ class EmiliaPreparer:
         Emotion tags like <laugh>, <sigh>, <cry> are converted to special tokens
         instead of being encoded as regular text.
         """
-        import re
-
-        # Build regex pattern for all emotion tags
-        emotion_pattern = '|'.join(re.escape(tag) for tag in EMOTION_TAGS.keys())
-        pattern = f'({emotion_pattern})'
-
-        # Split text by emotion tags, keeping the tags
-        parts = re.split(pattern, text)
-
-        token_ids = []
-        for part in parts:
-            if not part:
-                continue
-            if part in EMOTION_TAGS:
-                # Add emotion tag as special token
-                token_ids.append(EMOTION_TAGS[part])
-            else:
-                # Encode regular text
-                encoded = self.tokenizer.encode(part)
-                token_ids.extend(encoded)
-
-        conditioning_ids = (
-            [START_OF_HUMAN]
-            + token_ids
-            + [END_OF_HUMAN]
-            + [START_OF_AI]
-            + [START_OF_SPEECH]
-        )
-        return conditioning_ids
+        return encode_tts_text(text, self.tokenizer)
 
     def process_sample(self, sample: dict) -> dict:
         """
@@ -248,11 +189,9 @@ class EmiliaPreparer:
 
 def merge_parts(input_dir: str, output_dir: str, batch_size: int = 500):
     """Merge multiple dataset parts into a single dataset."""
-    part_dirs = sorted([
-        os.path.join(input_dir, d)
-        for d in os.listdir(input_dir)
-        if d.startswith("part_")
-    ])
+    part_dirs = sorted(
+        [os.path.join(input_dir, d) for d in os.listdir(input_dir) if d.startswith("part_")]
+    )
 
     if not part_dirs:
         print("No parts found to merge")
@@ -263,10 +202,10 @@ def merge_parts(input_dir: str, output_dir: str, batch_size: int = 500):
     merged_datasets = []
 
     for i in tqdm(range(0, len(part_dirs), batch_size), desc="Loading batches"):
-        batch_dirs = part_dirs[i:i + batch_size]
+        batch_dirs = part_dirs[i : i + batch_size]
         batch_datasets = []
 
-        for part_dir in tqdm(batch_dirs, desc=f"Batch {i//batch_size}", leave=False):
+        for part_dir in tqdm(batch_dirs, desc=f"Batch {i // batch_size}", leave=False):
             try:
                 ds = load_from_disk(part_dir)
                 batch_datasets.append(ds)
@@ -277,7 +216,7 @@ def merge_parts(input_dir: str, output_dir: str, batch_size: int = 500):
         if batch_datasets:
             batch_merged = concatenate_datasets(batch_datasets)
             merged_datasets.append(batch_merged)
-            print(f"Batch {i//batch_size}: {len(batch_merged)} samples")
+            print(f"Batch {i // batch_size}: {len(batch_merged)} samples")
 
     print("Final merge...")
     final_dataset = concatenate_datasets(merged_datasets)
@@ -301,11 +240,13 @@ def prepare_emilia_dataset(
     dacvae_model: str,
     batch_size: int,
     max_samples: int,
+    dacvae_backend: str = "bundled",
 ):
     """Prepare Emilia dataset with distributed processing support."""
     local_rank, world_size, is_distributed = setup_distributed()
+    rank = dist.get_rank() if is_distributed else 0
     device = f"cuda:{local_rank}" if torch.cuda.is_available() else "cpu"
-    is_main = local_rank == 0
+    is_main = rank == 0
 
     if is_main:
         print("=" * 80)
@@ -323,29 +264,30 @@ def prepare_emilia_dataset(
 
     path = f"{dataset_type}/{language}/**/*.tar"
     dataset = load_dataset(
-        "amphion/Emilia-Dataset",
-        data_files={"train": path},
-        split="train",
-        streaming=True
+        "amphion/Emilia-Dataset", data_files={"train": path}, split="train", streaming=True
     )
 
     if is_main:
         print("Dataset loaded in streaming mode")
 
-    preparer = EmiliaPreparer(dacvae_model=dacvae_model, device=device)
+    preparer = EmiliaPreparer(
+        dacvae_model=dacvae_model,
+        device=device,
+        dacvae_backend=dacvae_backend,
+    )
 
     if is_main:
         print(f"DACVAE sample rate: {preparer.sample_rate}")
 
     batch_data = []
     sample_count = 0
-    part_idx = local_rank
+    part_idx = rank
 
     dataset_iter = iter(dataset)
 
     try:
-        for i, sample in enumerate(tqdm(dataset_iter, desc=f"GPU {local_rank}", disable=not is_main)):
-            if is_distributed and i % world_size != local_rank:
+        for i, sample in enumerate(tqdm(dataset_iter, desc=f"Rank {rank}", disable=not is_main)):
+            if is_distributed and i % world_size != rank:
                 continue
 
             if max_samples and sample_count >= max_samples:
@@ -386,7 +328,7 @@ def prepare_emilia_dataset(
         dist.barrier()
 
     if is_main:
-        print(f"\nGPU {local_rank}: {sample_count} samples processed")
+        print(f"\nRank {rank}: {sample_count} samples processed")
 
         merged_dir = output_dir + "_merged"
         final_dataset = merge_parts(output_dir, merged_dir)
@@ -401,11 +343,11 @@ def prepare_emilia_dataset(
                     shutil.move(os.path.join(merged_dir, f), output_dir)
                 shutil.rmtree(merged_dir, ignore_errors=True)
 
-            print(f"\nDataset columns (for training):")
-            print(f"  - latents: DACVAE encoded audio")
-            print(f"  - conditioning_ids: Tokenized text with special tokens")
-            print(f"\nTokenizer info:")
-            print(f"  Tokenizer: tiktoken cl100k_base")
+            print("\nDataset columns (for training):")
+            print("  - latents: DACVAE encoded audio")
+            print("  - conditioning_ids: Tokenized text with special tokens")
+            print("\nTokenizer info:")
+            print("  Tokenizer: tiktoken cl100k_base")
             print(f"  Vocab size: {TOKENIZER_LENGTH}")
             print(f"  Special tokens: {START_OF_TEXT} to {PAD_TOKEN}")
 
@@ -418,6 +360,7 @@ if __name__ == "__main__":
         language=LANGUAGE,
         dataset_type=DATASET_TYPE,
         dacvae_model=DACVAE_MODEL,
+        dacvae_backend=DACVAE_BACKEND,
         batch_size=BATCH_SIZE,
         max_samples=MAX_SAMPLES,
     )

@@ -1,6 +1,7 @@
+import math
+
 import torch
 import torch.nn as nn
-import math
 
 
 class TimestepEmbedding(nn.Module):
@@ -58,7 +59,9 @@ class TimestepEmbedding(nn.Module):
         return emb
 
 
-def get_timestep_embedding(timesteps: torch.Tensor, embedding_dim: int, max_period: int = 10000) -> torch.Tensor:
+def get_timestep_embedding(
+    timesteps: torch.Tensor, embedding_dim: int, max_period: int = 10000
+) -> torch.Tensor:
     """
     Standalone function for sinusoidal timestep embedding.
 

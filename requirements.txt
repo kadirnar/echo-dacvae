@@ -6,6 +6,10 @@ accelerate
 liger_kernel
 tiktoken
 einops
+numpy
+huggingface-hub
+PyYAML
+tqdm
 rotary-embedding-torch
 soundfile
 librosa

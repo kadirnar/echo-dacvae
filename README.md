@@ -1,181 +1,195 @@
-# VyvoTTS
+# Vyvo Turbo
 
-Text-to-speech system using EchoDiT architecture with flow matching and DACVAE audio codec.
+Vyvo Turbo is an experimental text-to-speech toolkit built around EchoDiT,
+flow matching and DACVAE audio latents.
+
+> A compatible EchoDiT checkpoint is required for inference. Model dimensions
+> passed to the inference class must match the checkpoint used during training.
+
+## Requirements
+
+- Python 3.10+
+- PyTorch and torchaudio
+- An NVIDIA CUDA GPU for training
+- An NVIDIA CUDA 12 environment for the optional `fast-dacvae` package
 
 ## Installation
 
 ```bash
+git clone https://github.com/Vyvo-Labs/Vyvo-Turbo.git
+cd Vyvo-Turbo
 pip install -e .
 ```
 
-## Training with Speaker-ID (EchoTTS Style)
-
-VyvoTTS supports speaker-ID based training following the EchoTTS architecture. Training uses tuples of (speaker_reference_audio, target_text, target_audio).
-
-### Step 1: Prepare Dataset
-
-Your HuggingFace dataset must have:
-- `audio` column: `{"array": [...], "sampling_rate": int}`
-- `text` column (or `transcript`, `sentence`)
-- `speaker_id` column: Speaker identifier for grouping
+Install the optional
+[`fast-dacvae`](https://github.com/kadirnar/fast-dacvae) backend with:
 
 ```bash
-# Edit configuration in vyvotts/dataset/prepare.py
-DATASET_NAME = "username/dataset-name"
-OUTPUT_DIR = "/path/to/output"
-USE_SPEAKER_ID = True  # Enable speaker-ID training
-SPEAKER_ID_COLUMN = "speaker_id"  # Column name for speaker ID
-MAX_SPEAKER_REF_SECONDS = 120  # Max 2 minutes reference
-
-# Run preparation (Single GPU)
-python -m vyvotts.dataset.prepare
-
-# Multi-GPU
-torchrun --nproc_per_node=8 -m vyvotts.dataset.prepare
-
+pip install -e ".[fast-dacvae]"
 ```
 
-The prepared dataset will contain:
-- `latents`: DACVAE encoded target audio
-- `conditioning_ids`: Tokenized text with special tokens
-- `speaker_latents`: DACVAE encoded speaker reference (up to 2 minutes)
+The default `bundled` backend works without this extra.
 
-### Step 2: Train
+To download a Hugging Face checkpoint:
 
 ```bash
-# Edit configuration in vyvotts/configs/echodit_config.yaml
-# Set TTS_dataset_local to your prepared dataset path
-# Key speaker-ID settings:
-#   use_speaker_conditioning: true
-#   cfg_dropout_text: 0.1      # 10% text dropout (independent)
-#   cfg_dropout_speaker: 0.1   # 10% speaker dropout (independent)
-
-# Single GPU
-python -m vyvotts.train
-
-# Multi-GPU
-torchrun --nproc_per_node=8 -m vyvotts.train
+hf auth login
+python hf_down.py --repo-id Vyvo/echo-ft --local-dir checkpoints
 ```
 
-## Training without Speaker-ID
-
-For datasets without speaker information:
-
-```bash
-# Edit configuration in vyvotts/dataset/prepare.py
-USE_SPEAKER_ID = False
-
-# Prepare and train as above
-python -m vyvotts.dataset.prepare
-python -m vyvotts.train
-```
-
-## Fine-tuning with HuggingFace Dataset
-
-### Step 1: Prepare Dataset
-
-```bash
-# Single GPU
-python -m vyvotts.dataset.finetune_prepare \
-    --dataset "username/dataset-name" \
-    --output_dir "finetune_data"
-
-# Multi-GPU
-torchrun --nproc_per_node=8 -m vyvotts.dataset.finetune_prepare \
-    --dataset "username/dataset-name" \
-    --output_dir "finetune_data"
-```
-
-### Step 2: Fine-tune
-
-```bash
-# Edit configuration in vyvotts/configs/finetune_config.yaml
-# Set dataset path and pretrained model path
-
-# Single GPU
-python -m vyvotts.finetune
-
-# Multi-GPU
-torchrun --nproc_per_node=8 -m vyvotts.finetune
-```
+Public repositories do not require a login.
 
 ## Inference
 
 ```bash
-python -m vyvotts.inference
+python -m vyvotts.inference \
+  --checkpoint checkpoints/model.bin \
+  --text "Hello, world!" \
+  --output output.wav
 ```
+
+Select the external DACVAE implementation with
+`--dacvae-backend fast`:
+
+```bash
+python -m vyvotts.inference \
+  --checkpoint checkpoints/model.bin \
+  --text "Hello, world!" \
+  --output output.wav \
+  --dacvae-backend fast
+```
+
+Python API:
 
 ```python
 from vyvotts import FlowMatchingTTSInference
 
 tts = FlowMatchingTTSInference(
     flow_model_path="checkpoints/model.bin",
-    device="cuda"
+    dacvae_backend="bundled",  # "bundled", "fast", or "auto"
+    device="cuda",
 )
-
-audio = tts.synthesize(text="Hello, world!", num_steps=64)
+audio = tts.synthesize("Hello, world!", num_steps=64)
 tts.save_audio(audio, "output.wav")
 ```
 
-## Emilia Dataset
+## DACVAE backends
 
-For Emilia dataset (json/mp3 format):
+| Backend | Description |
+| --- | --- |
+| `bundled` | Repository implementation and the default for compatibility |
+| `fast` | Optional `fast-dacvae` model implementation |
+| `auto` | Uses `fast` when the `fast-dacvae` distribution is installed, otherwise `bundled` |
+
+The `fast` backend loads checkpoint architecture metadata and validates every
+weight strictly. This is necessary because
+[`facebook/dacvae-watermarked`](https://huggingface.co/facebook/dacvae-watermarked)
+uses 48 kHz audio, hop length 1920 and 128-channel latents rather than the
+external package's constructor defaults.
+
+Vyvo Turbo intentionally does not call `fast-dacvae`'s current
+`optimize_dacvae()` function. That function captures a fixed-size, full
+encode-to-decode CUDA graph, while TTS needs to decode new, variable-length
+latent tensors. The optional backend therefore provides compatible eager
+loading, encoding and decoding; it does not currently claim the upstream
+full-codec benchmark speedup for TTS generation.
+
+Check the selected implementation without downloading model weights:
 
 ```bash
-# Edit configuration in vyvotts/dataset/emilia_prepare.py
-OUTPUT_DIR = "/path/to/output"
-LANGUAGE = "EN"  # EN, ZH, DE, FR, JA, KO
-
-# Run preparation
-python -m vyvotts.dataset.emilia_prepare
-
-# Multi-GPU
-torchrun --nproc_per_node=8 -m vyvotts.dataset.emilia_prepare
+python -m vyvotts.dacvae --backend auto
 ```
 
-## Emotion Tags (Expressive TTS)
+## Prepare a dataset
 
-VyvoTTS supports emotion/expression tags for expressive speech synthesis. During fine-tuning, the model learns to map these tags to corresponding sounds.
+For a Hugging Face dataset with `audio` and `text` columns:
 
-**Supported Tags:**
+```bash
+python -m vyvotts.dataset.prepare_dataset \
+  --source hf \
+  --dataset owner/dataset \
+  --output data/prepared
+```
 
-| Category | Tags |
-|----------|------|
-| Laughter | `<laugh>`, `<chuckle>` |
-| Breathing | `<sigh>`, `<gasp>`, `<breath>`, `<exhale>`, `<inhale>`, `<yawn>` |
-| Sounds | `<cough>`, `<clear_throat>`, `<sniffle>`, `<groan>` |
-| Emotions | `<cry>`, `<sob>`, `<scream>` |
-| Speech Style | `<whisper>`, `<shout>`, `<mumble>`, `<hum>`, `<sing>` |
-| Pauses | `<pause>`, `<silence>` |
-| Background | `<applause>`, `<music>`, `<noise>` |
+For local files:
 
-**Usage:**
+```bash
+python -m vyvotts.dataset.prepare_dataset \
+  --source local \
+  --input_dir data/audio \
+  --transcript_file transcripts.txt \
+  --output data/prepared
+```
+
+`transcripts.txt` uses one `filename|text` pair per line. Add
+`--dacvae-backend fast` to either command to use the optional backend.
+
+Prepared samples contain:
+
+| Field | Shape | Description |
+| --- | --- | --- |
+| `latents` | `[D, T]` | DACVAE audio latents |
+| `conditioning_ids` | `[L]` | Tokenized text and TTS control tokens |
+| `speaker_latents` | `[D, T_ref]` | Optional speaker-reference latents |
+
+## Training
+
+Update dataset paths and model settings in
+`vyvotts/configs/echodit_config.yaml`, then run:
+
+```bash
+python -m vyvotts.train
+```
+
+For distributed training:
+
+```bash
+torchrun --nproc_per_node=8 -m vyvotts.train
+```
+
+Set `dacvae_backend: "fast"` in the YAML file when the optional backend should
+be used for validation decoding.
+
+## Fine-tuning
+
+Prepare a Hugging Face dataset:
+
+```bash
+python -m vyvotts.dataset.finetune_prepare \
+  --dataset owner/dataset \
+  --output_dir finetune_data
+```
+
+Update `vyvotts/configs/finetune_config.yaml`, then run:
+
+```bash
+python -m vyvotts.finetune
+```
+
+Both commands can also be launched with `torchrun`.
+
+## Emotion tags
+
+Dataset preparation and inference share one tokenizer implementation. Supported
+tags include `<laugh>`, `<sigh>`, `<gasp>`, `<cry>`, `<whisper>`, `<shout>`,
+`<pause>`, `<music>` and `<noise>`.
 
 ```python
-# Text with emotion tags
-text = "Hello <laugh> that was funny! <sigh> Anyway, let me continue."
-
-# The model will produce laughter and sigh sounds at the tagged positions
-audio = tts.synthesize(text=text, num_steps=64)
+audio = tts.synthesize("That was funny <laugh> Let me continue.")
 ```
 
-**Fine-tuning for Emotion Tags:**
+The checkpoint must have been trained with tagged examples for these controls
+to affect the generated audio.
 
-1. Prepare a dataset where audio contains expressive elements (laughter, sighs, etc.)
-2. Annotate text with corresponding emotion tags at the right positions
-3. Fine-tune the pretrained model on this dataset
+## Current limitations
 
-## Architecture
-
-VyvoTTS follows the EchoTTS architecture:
-- **Text Encoder**: Transformer encoder for text conditioning
-- **Speaker Reference Encoder**: Processes reference audio latents with patching
-- **DiT Decoder**: Flow matching decoder with joint attention to text and speaker
-
-Independent CFG dropout is applied during training:
-- 10% text dropout (independent)
-- 10% speaker dropout (independent)
+- This repository does not include an EchoDiT checkpoint.
+- Speaker-reference latents are supported by the training data path, but the
+  public inference API does not yet accept a speaker reference.
+- Realtime SCM caching requires the separate `cache-dit` package; caching is
+  disabled by default.
+- `fast-dacvae` and its CUDA dependencies are optional and Linux/NVIDIA focused.
 
 ## License
 
-MIT License
+MIT. See [LICENSE](LICENSE).

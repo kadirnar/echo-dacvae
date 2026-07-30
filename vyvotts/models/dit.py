@@ -1,4 +1,3 @@
-from typing import Tuple, List, Optional
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -36,8 +35,9 @@ def get_timestep_embedding(
     half = embed_size // 2
 
     freqs = 1000 * torch.exp(
-        -torch.log(torch.tensor(10000.0)) *
-        torch.arange(start=0, end=half, dtype=torch.float32) / half
+        -torch.log(torch.tensor(10000.0))
+        * torch.arange(start=0, end=half, dtype=torch.float32)
+        / half
     ).to(timestep.device)
 
     args = timestep[..., None] * freqs[None]
@@ -49,16 +49,12 @@ def get_timestep_embedding(
 class RMSNorm(nn.Module):
     """Root Mean Square Layer Normalization."""
 
-    def __init__(
-        self,
-        model_size: int | Tuple[int, ...],
-        eps: float = 1e-6
-    ):
+    def __init__(self, model_size: int | tuple[int, ...], eps: float = 1e-6):
         super().__init__()
         self.eps = eps
 
         if isinstance(model_size, int):
-            model_size = (model_size, )
+            model_size = (model_size,)
         self.weight = nn.Parameter(torch.ones(model_size))
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -77,12 +73,7 @@ class LowRankAdaLN(nn.Module):
     of the modulation parameters.
     """
 
-    def __init__(
-        self,
-        model_size: int,
-        rank: int,
-        eps: float = 1e-6
-    ):
+    def __init__(self, model_size: int, rank: int, eps: float = 1e-6):
         super().__init__()
         self.eps = eps
 
@@ -100,7 +91,7 @@ class LowRankAdaLN(nn.Module):
         self,
         x: torch.Tensor,
         cond_embed: torch.Tensor,
-    ) -> Tuple[torch.Tensor, torch.Tensor]:
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         """
         Args:
             x: Input tensor [B, T, D]
@@ -142,7 +133,7 @@ class JointAttention(nn.Module):
         text_model_size: int,
         speaker_model_size: int,
         speaker_patch_size: int,
-        norm_eps: float = 1e-6
+        norm_eps: float = 1e-6,
     ):
         super().__init__()
         self.speaker_patch_size = speaker_patch_size
@@ -186,10 +177,10 @@ class JointAttention(nn.Module):
         text_mask: torch.Tensor,
         speaker_mask: torch.Tensor,
         freqs_cis: torch.Tensor,
-        kv_cache_text: Tuple[torch.Tensor, torch.Tensor],
-        kv_cache_speaker: Tuple[torch.Tensor, torch.Tensor],
+        kv_cache_text: tuple[torch.Tensor, torch.Tensor],
+        kv_cache_speaker: tuple[torch.Tensor, torch.Tensor],
         start_pos: int | None = None,
-        kv_cache_latent: Tuple[torch.Tensor, torch.Tensor] | None = None,
+        kv_cache_latent: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> torch.Tensor:
         """
         Forward pass with joint attention.
@@ -235,22 +226,19 @@ class JointAttention(nn.Module):
         # Handle latent context (autoregressive past)
         if kv_cache_latent is None or kv_cache_latent[0].shape[1] == 0:
             xk_latent = torch.zeros(
-                (batch_size, 0, self.num_heads, xq.shape[-1]),
-                device=x.device,
-                dtype=x.dtype
+                (batch_size, 0, self.num_heads, xq.shape[-1]), device=x.device, dtype=x.dtype
             )
             xv_latent = torch.zeros(
-                (batch_size, 0, self.num_heads, xq.shape[-1]),
-                device=x.device,
-                dtype=x.dtype
+                (batch_size, 0, self.num_heads, xq.shape[-1]), device=x.device, dtype=x.dtype
             )
             latent_mask = torch.zeros((batch_size, 0), dtype=torch.bool, device=x.device)
         else:
             xk_latent, xv_latent = kv_cache_latent
             # Mask latent positions that are in the future
-            latent_positions = torch.arange(
-                xk_latent.shape[1], device=x.device, dtype=torch.long
-            ) * self.speaker_patch_size
+            latent_positions = (
+                torch.arange(xk_latent.shape[1], device=x.device, dtype=torch.long)
+                * self.speaker_patch_size
+            )
             latent_mask = (latent_positions[None, :] < start_pos).expand(
                 batch_size, xk_latent.shape[1]
             )
@@ -273,7 +261,7 @@ class JointAttention(nn.Module):
                 key=xk.transpose(1, 2),
                 value=xv.transpose(1, 2),
                 attn_mask=mask,
-                is_causal=False
+                is_causal=False,
             ).transpose(1, 2)
 
         output = output.reshape(batch_size, seq_len, -1)
@@ -283,7 +271,7 @@ class JointAttention(nn.Module):
 
         return output
 
-    def get_kv_cache_text(self, text_state: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+    def get_kv_cache_text(self, text_state: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """Precompute K, V for text context."""
         batch_size = text_state.shape[0]
         xk = self.wk_text(text_state).reshape(batch_size, text_state.shape[1], self.num_heads, -1)
@@ -291,17 +279,23 @@ class JointAttention(nn.Module):
         xk = self.k_norm(xk)
         return xk, xv
 
-    def get_kv_cache_speaker(self, speaker_state: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+    def get_kv_cache_speaker(
+        self, speaker_state: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         """Precompute K, V for speaker context."""
         batch_size = speaker_state.shape[0]
-        xk = self.wk_speaker(speaker_state).reshape(batch_size, speaker_state.shape[1], self.num_heads, -1)
-        xv = self.wv_speaker(speaker_state).reshape(batch_size, speaker_state.shape[1], self.num_heads, -1)
+        xk = self.wk_speaker(speaker_state).reshape(
+            batch_size, speaker_state.shape[1], self.num_heads, -1
+        )
+        xv = self.wv_speaker(speaker_state).reshape(
+            batch_size, speaker_state.shape[1], self.num_heads, -1
+        )
         xk = self.k_norm(xk)
         return xk, xv
 
     def get_kv_cache_latent(
         self, latent_state: torch.Tensor, freqs_cis: torch.Tensor
-    ) -> Tuple[torch.Tensor, torch.Tensor]:
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         """Precompute K, V for latent context with RoPE."""
         batch_size = latent_state.shape[0]
         seq_len = latent_state.shape[1]
@@ -317,11 +311,7 @@ class JointAttention(nn.Module):
 class MLP(nn.Module):
     """SwiGLU MLP as used in LLaMA."""
 
-    def __init__(
-        self,
-        model_size: int,
-        intermediate_size: int
-    ):
+    def __init__(self, model_size: int, intermediate_size: int):
         super().__init__()
         self.w1 = nn.Linear(model_size, intermediate_size, bias=False)
         self.w3 = nn.Linear(model_size, intermediate_size, bias=False)
@@ -334,13 +324,7 @@ class MLP(nn.Module):
 class SelfAttention(nn.Module):
     """Standard self-attention for encoder blocks."""
 
-    def __init__(
-        self,
-        model_size: int,
-        num_heads: int,
-        is_causal: bool,
-        norm_eps: float
-    ):
+    def __init__(self, model_size: int, num_heads: int, is_causal: bool, norm_eps: float):
         super().__init__()
         self.num_heads = num_heads
         self.is_causal = is_causal
@@ -356,10 +340,7 @@ class SelfAttention(nn.Module):
         self.k_norm = RMSNorm((num_heads, model_size // num_heads), eps=norm_eps)
 
     def forward(
-        self,
-        x: torch.Tensor,
-        mask: torch.Tensor | None,
-        freqs_cis: torch.Tensor
+        self, x: torch.Tensor, mask: torch.Tensor | None, freqs_cis: torch.Tensor
     ) -> torch.Tensor:
         batch_size, seq_len = x.shape[:2]
 
@@ -384,7 +365,7 @@ class SelfAttention(nn.Module):
                 key=xk.transpose(1, 2),
                 value=xv.transpose(1, 2),
                 attn_mask=mask,
-                is_causal=self.is_causal
+                is_causal=self.is_causal,
             ).transpose(1, 2)
         else:
             # Use FA3 when no mask (faster path)
@@ -407,28 +388,19 @@ class EncoderTransformerBlock(nn.Module):
         num_heads: int,
         intermediate_size: int,
         is_causal: bool,
-        norm_eps: float
+        norm_eps: float,
     ):
         super().__init__()
         self.attention = SelfAttention(
-            model_size=model_size,
-            num_heads=num_heads,
-            is_causal=is_causal,
-            norm_eps=norm_eps
+            model_size=model_size, num_heads=num_heads, is_causal=is_causal, norm_eps=norm_eps
         )
-        self.mlp = MLP(
-            model_size=model_size,
-            intermediate_size=intermediate_size
-        )
+        self.mlp = MLP(model_size=model_size, intermediate_size=intermediate_size)
 
         self.attention_norm = RMSNorm(model_size, norm_eps)
         self.mlp_norm = RMSNorm(model_size, norm_eps)
 
     def forward(
-        self,
-        x: torch.Tensor,
-        mask: torch.Tensor | None,
-        freqs_cis: torch.Tensor
+        self, x: torch.Tensor, mask: torch.Tensor | None, freqs_cis: torch.Tensor
     ) -> torch.Tensor:
         x = x + self.attention(self.attention_norm(x), mask, freqs_cis)
         x = x + self.mlp(self.mlp_norm(x))
@@ -460,24 +432,13 @@ class DiTBlock(nn.Module):
             text_model_size=text_model_size,
             speaker_model_size=speaker_model_size,
             speaker_patch_size=speaker_patch_size,
-            norm_eps=norm_eps
+            norm_eps=norm_eps,
         )
 
-        self.mlp = MLP(
-            model_size=model_size,
-            intermediate_size=intermediate_size
-        )
+        self.mlp = MLP(model_size=model_size, intermediate_size=intermediate_size)
 
-        self.attention_adaln = LowRankAdaLN(
-            model_size=model_size,
-            rank=adaln_rank,
-            eps=norm_eps
-        )
-        self.mlp_adaln = LowRankAdaLN(
-            model_size=model_size,
-            rank=adaln_rank,
-            eps=norm_eps
-        )
+        self.attention_adaln = LowRankAdaLN(model_size=model_size, rank=adaln_rank, eps=norm_eps)
+        self.mlp_adaln = LowRankAdaLN(model_size=model_size, rank=adaln_rank, eps=norm_eps)
 
     def forward(
         self,
@@ -486,16 +447,22 @@ class DiTBlock(nn.Module):
         text_mask: torch.Tensor,
         speaker_mask: torch.Tensor,
         freqs_cis: torch.Tensor,
-        kv_cache_text: Tuple[torch.Tensor, torch.Tensor],
-        kv_cache_speaker: Tuple[torch.Tensor, torch.Tensor],
+        kv_cache_text: tuple[torch.Tensor, torch.Tensor],
+        kv_cache_speaker: tuple[torch.Tensor, torch.Tensor],
         start_pos: int | None,
-        kv_cache_latent: Tuple[torch.Tensor, torch.Tensor] | None,
+        kv_cache_latent: tuple[torch.Tensor, torch.Tensor] | None,
     ) -> torch.Tensor:
         # Attention with AdaLN
         x_norm, attention_gate = self.attention_adaln(x, cond_embed)
         x = x + attention_gate * self.attention(
-            x_norm, text_mask, speaker_mask, freqs_cis,
-            kv_cache_text, kv_cache_speaker, start_pos, kv_cache_latent
+            x_norm,
+            text_mask,
+            speaker_mask,
+            freqs_cis,
+            kv_cache_text,
+            kv_cache_speaker,
+            start_pos,
+            kv_cache_latent,
         )
 
         # MLP with AdaLN
@@ -527,22 +494,16 @@ class TextEncoder(nn.Module):
                 num_heads=num_heads,
                 intermediate_size=intermediate_size,
                 is_causal=False,
-                norm_eps=norm_eps
+                norm_eps=norm_eps,
             )
             self.blocks.append(block)
 
         self.head_dim = model_size // num_heads
 
-    def forward(
-        self,
-        input_ids: torch.Tensor,
-        mask: torch.Tensor | None = None
-    ) -> torch.Tensor:
+    def forward(self, input_ids: torch.Tensor, mask: torch.Tensor | None = None) -> torch.Tensor:
         x = self.text_embedding(input_ids)
 
-        freqs_cis = precompute_freqs_cis(
-            self.head_dim, input_ids.shape[1]
-        ).to(x.device)
+        freqs_cis = precompute_freqs_cis(self.head_dim, input_ids.shape[1]).to(x.device)
 
         for block in self.blocks:
             x = block(x, mask, freqs_cis)
@@ -579,7 +540,7 @@ class SpeakerEncoder(nn.Module):
                 num_heads=num_heads,
                 intermediate_size=intermediate_size,
                 is_causal=True,  # Causal for speaker context
-                norm_eps=norm_eps
+                norm_eps=norm_eps,
             )
             self.blocks.append(block)
 
@@ -591,15 +552,13 @@ class SpeakerEncoder(nn.Module):
         x = latent.reshape(
             *latent.shape[:-2],
             latent.shape[-1] // self.patch_size,  # T // patch_size = num_patches
-            latent.shape[-2] * self.patch_size    # D * patch_size = patch_dim
+            latent.shape[-2] * self.patch_size,  # D * patch_size = patch_dim
         )
 
         x = self.in_proj(x)
-        x = x / 6.  # Activation scaling (from paper)
+        x = x / 6.0  # Activation scaling (from paper)
 
-        freqs_cis = precompute_freqs_cis(
-            self.head_dim, x.shape[1]
-        ).to(x.device)
+        freqs_cis = precompute_freqs_cis(self.head_dim, x.shape[1]).to(x.device)
 
         for block in self.blocks:
             x = block(x, None, freqs_cis)
@@ -723,10 +682,10 @@ class EchoDiT(nn.Module):
         t: torch.Tensor,  # [B] timesteps
         text_mask: torch.Tensor,
         speaker_mask: torch.Tensor,
-        kv_cache_text: List[Tuple[torch.Tensor, torch.Tensor]],
-        kv_cache_speaker: List[Tuple[torch.Tensor, torch.Tensor]],
+        kv_cache_text: list[tuple[torch.Tensor, torch.Tensor]],
+        kv_cache_speaker: list[tuple[torch.Tensor, torch.Tensor]],
         start_pos: int | None = None,
-        kv_cache_latent: List[Tuple[torch.Tensor, torch.Tensor]] | None = None,
+        kv_cache_latent: list[tuple[torch.Tensor, torch.Tensor]] | None = None,
     ) -> torch.Tensor:
         """
         Forward pass.
@@ -789,7 +748,7 @@ class EchoDiT(nn.Module):
         self,
         text_input_ids: torch.Tensor,
         text_mask: torch.Tensor | None = None,
-    ) -> List[Tuple[torch.Tensor, torch.Tensor]]:
+    ) -> list[tuple[torch.Tensor, torch.Tensor]]:
         """Precompute text KV cache."""
         text_state = self.text_encoder(text_input_ids, text_mask)
         text_state = self.text_norm(text_state)
@@ -798,7 +757,7 @@ class EchoDiT(nn.Module):
     def get_kv_cache_speaker(
         self,
         speaker_latent: torch.Tensor,
-    ) -> List[Tuple[torch.Tensor, torch.Tensor]]:
+    ) -> list[tuple[torch.Tensor, torch.Tensor]]:
         """Precompute speaker KV cache."""
         speaker_state = self.speaker_encoder(speaker_latent)
         speaker_state = self.speaker_norm(speaker_state)
@@ -807,7 +766,7 @@ class EchoDiT(nn.Module):
     def get_kv_cache_latent(
         self,
         prefix_latent: torch.Tensor,
-    ) -> List[Tuple[torch.Tensor, torch.Tensor]]:
+    ) -> list[tuple[torch.Tensor, torch.Tensor]]:
         """Precompute latent KV cache (for autoregressive generation)."""
         latent_state = self.latent_encoder(prefix_latent)
         latent_state = self.latent_norm(latent_state)
@@ -818,7 +777,9 @@ class EchoDiT(nn.Module):
         positions = torch.arange(seq_len, device=latent_state.device) * self.speaker_patch_size
         freqs_latent = freqs_cis[positions]
 
-        return [block.attention.get_kv_cache_latent(latent_state, freqs_latent) for block in self.blocks]
+        return [
+            block.attention.get_kv_cache_latent(latent_state, freqs_latent) for block in self.blocks
+        ]
 
     @property
     def device(self) -> torch.device:
