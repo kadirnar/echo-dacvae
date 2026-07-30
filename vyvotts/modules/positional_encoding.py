@@ -1,6 +1,7 @@
+import math
+
 import torch
 import torch.nn as nn
-import math
 
 
 class RotaryPositionalEncoding(nn.Module):
@@ -74,9 +75,7 @@ def rotate_half(x: torch.Tensor) -> torch.Tensor:
     return torch.cat((-x2, x1), dim=-1)
 
 
-def apply_rotary_pos_emb(
-    x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor
-) -> torch.Tensor:
+def apply_rotary_pos_emb(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
     """
     Apply rotary position embeddings to input tensor.
 
@@ -131,9 +130,7 @@ class LearnedPositionalEncoding(nn.Module):
         """
         seq_len = x.shape[1]
         if seq_len > self.max_seq_len:
-            raise ValueError(
-                f"Sequence length {seq_len} exceeds maximum {self.max_seq_len}"
-            )
+            raise ValueError(f"Sequence length {seq_len} exceeds maximum {self.max_seq_len}")
         return x + self.positional_embedding[:, :seq_len, :]
 
 
@@ -156,9 +153,7 @@ class SinusoidalPositionalEncoding(nn.Module):
         # Create positional encoding matrix
         pe = torch.zeros(max_seq_len, dim)
         position = torch.arange(0, max_seq_len, dtype=torch.float).unsqueeze(1)
-        div_term = torch.exp(
-            torch.arange(0, dim, 2).float() * (-math.log(10000.0) / dim)
-        )
+        div_term = torch.exp(torch.arange(0, dim, 2).float() * (-math.log(10000.0) / dim))
 
         pe[:, 0::2] = torch.sin(position * div_term)
         pe[:, 1::2] = torch.cos(position * div_term)

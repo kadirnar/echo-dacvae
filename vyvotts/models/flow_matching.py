@@ -1,7 +1,5 @@
 import torch
 import torch.nn as nn
-from typing import Optional, List, Tuple
-from random import random
 
 from .dit import EchoDiT
 
@@ -74,16 +72,12 @@ class FlowMatchingEchoDiT(nn.Module):
         )
 
         # Null embeddings for unconditional generation (CFG)
-        self.register_buffer(
-            "null_text_embed",
-            torch.zeros(1, 1, text_model_size)
-        )
+        self.register_buffer("null_text_embed", torch.zeros(1, 1, text_model_size))
 
         if use_speaker_conditioning:
             # Null speaker must have time_dim = patch_size (minimum for patching)
             self.register_buffer(
-                "null_speaker_embed",
-                torch.zeros(1, latent_size, speaker_patch_size)
+                "null_speaker_embed", torch.zeros(1, latent_size, speaker_patch_size)
             )
 
     def forward(
@@ -91,8 +85,8 @@ class FlowMatchingEchoDiT(nn.Module):
         latents: torch.Tensor,  # [B, D=1024, T]
         conditioning_ids: torch.Tensor,  # [B, L] text token IDs
         timesteps: torch.Tensor,  # [B] timesteps in [0, 1]
-        attention_mask: Optional[torch.Tensor] = None,  # [B, L]
-        speaker_latent: Optional[torch.Tensor] = None,  # [B, D, T_speaker]
+        attention_mask: torch.Tensor | None = None,  # [B, L]
+        speaker_latent: torch.Tensor | None = None,  # [B, D, T_speaker]
         use_cfg_dropout: bool = True,
     ) -> torch.Tensor:
         """
@@ -120,7 +114,6 @@ class FlowMatchingEchoDiT(nn.Module):
 
         # Independent classifier-free guidance dropout (EchoTTS style)
         # Text and speaker are dropped independently at separate rates
-        use_null_speaker = False
         if self.training and use_cfg_dropout:
             # Text dropout (independent)
             text_cfg_mask = torch.rand(B, device=device) < self.cfg_dropout_text
@@ -140,9 +133,9 @@ class FlowMatchingEchoDiT(nn.Module):
                         null_speaker = torch.nn.functional.pad(
                             null_speaker,
                             (0, speaker_latent.shape[2] - null_speaker.shape[2]),
-                            value=0.0
+                            value=0.0,
                         )
-                    speaker_latent[speaker_cfg_mask] = null_speaker[:, :, :speaker_latent.shape[2]]
+                    speaker_latent[speaker_cfg_mask] = null_speaker[:, :, : speaker_latent.shape[2]]
 
         # Precompute KV caches for text
         kv_cache_text = self.dit.get_kv_cache_text(conditioning_ids, text_mask)
@@ -156,7 +149,11 @@ class FlowMatchingEchoDiT(nn.Module):
         else:
             # Null speaker (no speaker conditioning)
             # Create null speaker with time dim = patch_size (minimum for patching)
-            null_speaker = self.null_speaker_embed.expand(B, -1, -1) if self.use_speaker_conditioning else torch.zeros(B, self.latent_size, self.speaker_patch_size, device=device)
+            null_speaker = (
+                self.null_speaker_embed.expand(B, -1, -1)
+                if self.use_speaker_conditioning
+                else torch.zeros(B, self.latent_size, self.speaker_patch_size, device=device)
+            )
             kv_cache_speaker = self.dit.get_kv_cache_speaker(null_speaker)
             # Speaker mask: null_speaker has speaker_patch_size timesteps, which creates 1 patch
             num_null_patches = self.speaker_patch_size // self.dit.speaker_patch_size
@@ -182,12 +179,12 @@ class FlowMatchingEchoDiT(nn.Module):
         conditioning_ids: torch.Tensor,
         timesteps: torch.Tensor,
         cfg_scale: float = 2.0,
-        attention_mask: Optional[torch.Tensor] = None,
-        speaker_latent: Optional[torch.Tensor] = None,
+        attention_mask: torch.Tensor | None = None,
+        speaker_latent: torch.Tensor | None = None,
         cfg_mode: str = "joint",
-        cfg_scale_text: Optional[float] = None,
-        cfg_scale_speaker: Optional[float] = None,
-        step_idx: Optional[int] = None,
+        cfg_scale_text: float | None = None,
+        cfg_scale_speaker: float | None = None,
+        step_idx: int | None = None,
     ) -> torch.Tensor:
         """
         Forward pass with classifier-free guidance (inference).
@@ -214,13 +211,15 @@ class FlowMatchingEchoDiT(nn.Module):
         """
         if cfg_scale == 1.0 and cfg_mode == "joint":
             return self.forward(
-                latents, conditioning_ids, timesteps,
-                attention_mask, speaker_latent, use_cfg_dropout=False
+                latents,
+                conditioning_ids,
+                timesteps,
+                attention_mask,
+                speaker_latent,
+                use_cfg_dropout=False,
             )
 
         B = latents.shape[0]
-        device = latents.device
-
         # Default scales for independent/alternating
         if cfg_scale_text is None:
             cfg_scale_text = cfg_scale
@@ -229,8 +228,12 @@ class FlowMatchingEchoDiT(nn.Module):
 
         # Conditional prediction (always needed)
         v_cond = self.forward(
-            latents, conditioning_ids, timesteps,
-            attention_mask, speaker_latent, use_cfg_dropout=False
+            latents,
+            conditioning_ids,
+            timesteps,
+            attention_mask,
+            speaker_latent,
+            use_cfg_dropout=False,
         )
 
         if cfg_mode == "joint":
@@ -242,8 +245,7 @@ class FlowMatchingEchoDiT(nn.Module):
                 null_speaker = self.null_speaker_embed.expand(B, -1, -1)
 
             v_uncond = self.forward(
-                latents, null_ids, timesteps,
-                attention_mask, null_speaker, use_cfg_dropout=False
+                latents, null_ids, timesteps, attention_mask, null_speaker, use_cfg_dropout=False
             )
 
             # CFG: v = v_uncond + scale * (v_cond - v_uncond)
@@ -256,8 +258,7 @@ class FlowMatchingEchoDiT(nn.Module):
             # Unconditional text (keep speaker)
             null_ids = torch.zeros_like(conditioning_ids)
             v_uncond_text = self.forward(
-                latents, null_ids, timesteps,
-                attention_mask, speaker_latent, use_cfg_dropout=False
+                latents, null_ids, timesteps, attention_mask, speaker_latent, use_cfg_dropout=False
             )
 
             # Unconditional speaker (keep text)
@@ -266,8 +267,12 @@ class FlowMatchingEchoDiT(nn.Module):
                 null_speaker = self.null_speaker_embed.expand(B, -1, -1)
 
             v_uncond_speaker = self.forward(
-                latents, conditioning_ids, timesteps,
-                attention_mask, null_speaker, use_cfg_dropout=False
+                latents,
+                conditioning_ids,
+                timesteps,
+                attention_mask,
+                null_speaker,
+                use_cfg_dropout=False,
             )
 
             # Independent CFG formula
@@ -286,8 +291,12 @@ class FlowMatchingEchoDiT(nn.Module):
                 # Text guidance step
                 null_ids = torch.zeros_like(conditioning_ids)
                 v_uncond = self.forward(
-                    latents, null_ids, timesteps,
-                    attention_mask, speaker_latent, use_cfg_dropout=False
+                    latents,
+                    null_ids,
+                    timesteps,
+                    attention_mask,
+                    speaker_latent,
+                    use_cfg_dropout=False,
                 )
                 v_guided = v_cond + cfg_scale_text * (v_cond - v_uncond)
             else:
@@ -297,13 +306,19 @@ class FlowMatchingEchoDiT(nn.Module):
                     null_speaker = self.null_speaker_embed.expand(B, -1, -1)
 
                 v_uncond = self.forward(
-                    latents, conditioning_ids, timesteps,
-                    attention_mask, null_speaker, use_cfg_dropout=False
+                    latents,
+                    conditioning_ids,
+                    timesteps,
+                    attention_mask,
+                    null_speaker,
+                    use_cfg_dropout=False,
                 )
                 v_guided = v_cond + cfg_scale_speaker * (v_cond - v_uncond)
 
         else:
-            raise ValueError(f"Unknown CFG mode: {cfg_mode}. Use 'joint', 'independent', or 'alternating'")
+            raise ValueError(
+                f"Unknown CFG mode: {cfg_mode}. Use 'joint', 'independent', or 'alternating'"
+            )
 
         return v_guided
 
@@ -311,8 +326,8 @@ class FlowMatchingEchoDiT(nn.Module):
     def encode_text(
         self,
         conditioning_ids: torch.Tensor,
-        attention_mask: Optional[torch.Tensor] = None,
-    ) -> List[Tuple[torch.Tensor, torch.Tensor]]:
+        attention_mask: torch.Tensor | None = None,
+    ) -> list[tuple[torch.Tensor, torch.Tensor]]:
         """Encode text and return KV cache."""
         if attention_mask is None:
             attention_mask = torch.ones_like(conditioning_ids, dtype=torch.bool)
@@ -338,11 +353,11 @@ class FlowMatchingEchoDiT(nn.Module):
         Enable gradient checkpointing for the model.
         This is required by HuggingFace Trainer.
         """
-        if hasattr(self.dit, 'gradient_checkpointing_enable'):
+        if hasattr(self.dit, "gradient_checkpointing_enable"):
             self.dit.gradient_checkpointing_enable(gradient_checkpointing_kwargs)
         else:
             # Manual gradient checkpointing for EchoDiT
-            if hasattr(self.dit, 'gradient_checkpointing'):
+            if hasattr(self.dit, "gradient_checkpointing"):
                 self.dit.gradient_checkpointing = True
 
     def gradient_checkpointing_disable(self):
@@ -350,11 +365,11 @@ class FlowMatchingEchoDiT(nn.Module):
         Disable gradient checkpointing for the model.
         This is required by HuggingFace Trainer.
         """
-        if hasattr(self.dit, 'gradient_checkpointing_disable'):
+        if hasattr(self.dit, "gradient_checkpointing_disable"):
             self.dit.gradient_checkpointing_disable()
         else:
             # Manual gradient checkpointing for EchoDiT
-            if hasattr(self.dit, 'gradient_checkpointing'):
+            if hasattr(self.dit, "gradient_checkpointing"):
                 self.dit.gradient_checkpointing = False
 
 

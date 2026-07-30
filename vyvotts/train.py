@@ -1,33 +1,24 @@
+import os
+
 import torch
 import torch.nn as nn
-from datasets import load_dataset, load_from_disk
-from transformers import Trainer, TrainingArguments
-import numpy as np
-from torch.distributed.fsdp.fully_sharded_data_parallel import FullStateDictConfig
-from torch.distributed.fsdp import (
-    FullyShardedDataParallel as FSDP, FullStateDictConfig, StateDictType)
-from torch.utils.data import DataLoader, Dataset
-from torch.utils.data.distributed import DistributedSampler
-import yaml
 import wandb
+import yaml
+from datasets import load_dataset, load_from_disk
 from huggingface_hub import HfApi, snapshot_download
-import math
-import os
+from transformers import Trainer, TrainingArguments
+
+from vyvotts.dacvae import load_dacvae
+from vyvotts.dataset.data_collator import FlowMatchingDataCollator
+from vyvotts.losses.flow_matching_loss import FlowMatchingLoss
 
 # EchoDiT flow matching imports
 from vyvotts.models.flow_matching import create_flow_matching_echodit
-from vyvotts.losses.flow_matching_loss import FlowMatchingLoss
-from vyvotts.dataset.data_collator import FlowMatchingDataCollator
-from vyvotts.dacvae import DACVAE
-from vyvotts.solvers.ode_solver import ODESolver
 
 # Configuration
-config_file = os.path.join(
-    os.path.dirname(__file__),
-    "configs/echodit_config.yaml"
-)
+config_file = os.path.join(os.path.dirname(__file__), "configs/echodit_config.yaml")
 
-with open(config_file, "r") as file:
+with open(config_file) as file:
     config = yaml.safe_load(file)
 
 
@@ -83,7 +74,9 @@ def freeze_layers(model: nn.Module, config: dict) -> dict:
     return {
         "frozen_params": frozen_params,
         "trainable_params": trainable_params,
-        "frozen_ratio": frozen_params / (frozen_params + trainable_params) if (frozen_params + trainable_params) > 0 else 0,
+        "frozen_ratio": frozen_params / (frozen_params + trainable_params)
+        if (frozen_params + trainable_params) > 0
+        else 0,
     }
 
 
@@ -114,9 +107,9 @@ class EchoDiTTrainer(Trainer):
 
     def __init__(
         self,
-        dacvae=None,       # For validation (optional)
+        dacvae=None,  # For validation (optional)
         *args,
-        **kwargs
+        **kwargs,
     ):
         super().__init__(*args, **kwargs)
 
@@ -137,38 +130,12 @@ class EchoDiTTrainer(Trainer):
         self.repo_id = save_folder
         self.api = HfApi()
 
-    def get_train_dataloader(self):
-        """Create dataloader for TTS training."""
-        import torch.distributed as dist
-
-        # Check if running in distributed mode
-        if dist.is_available() and dist.is_initialized():
-            sampler = DistributedSampler(
-                self.train_dataset,
-                num_replicas=torch.distributed.get_world_size(),
-                rank=torch.distributed.get_rank(),
-                shuffle=True,
-            )
-        else:
-            sampler = None  # Use default sampler for single process
-
-        return DataLoader(
-            self.train_dataset,
-            batch_size=self.args.per_device_train_batch_size,
-            sampler=sampler,
-            shuffle=(sampler is None),  # Shuffle only if not using DistributedSampler
-            collate_fn=self.data_collator,
-            drop_last=self.args.dataloader_drop_last,
-            num_workers=self.args.dataloader_num_workers,
-            pin_memory=self.args.dataloader_pin_memory,
-        )
-
     def compute_loss(self, model, inputs, return_outputs=False, num_items_in_batch=None):
         """
         Compute flow matching loss for TTS.
 
         Args:
-            model: The model (unused, we use self.flow_model)
+            model: Model passed by Trainer, including any distributed wrapper
             inputs: Batch inputs
             return_outputs: Whether to return outputs
             num_items_in_batch: Number of items in batch (for loss scaling)
@@ -181,7 +148,7 @@ class EchoDiTTrainer(Trainer):
         speaker_latent = inputs.get("speaker_latents", None)
 
         loss = self.flow_loss_fn(
-            self.flow_model,
+            model,
             latents,
             conditioning_ids,
             conditioning_mask,
@@ -192,10 +159,12 @@ class EchoDiTTrainer(Trainer):
         # Log flow loss to wandb (only if wandb is initialized by Trainer)
         if self.state.global_step % self.args.logging_steps == 0:
             if wandb.run is not None:
-                wandb.log({
-                    "flow_loss": loss.item(),
-                    "global_step": self.state.global_step,
-                })
+                wandb.log(
+                    {
+                        "flow_loss": loss.item(),
+                        "global_step": self.state.global_step,
+                    }
+                )
 
         return (loss, None) if return_outputs else loss
 
@@ -213,7 +182,9 @@ class EchoDiTTrainer(Trainer):
         # For DDP, only save on rank 0
         if not dist.is_initialized() or dist.get_rank() == 0:
             # Get the underlying model (unwrap DDP if needed)
-            model_to_save = self.flow_model.module if hasattr(self.flow_model, 'module') else self.flow_model
+            model_to_save = (
+                self.flow_model.module if hasattr(self.flow_model, "module") else self.flow_model
+            )
             cpu_state_dict = model_to_save.state_dict()
             torch.save(cpu_state_dict, os.path.join(flow_model_dir, "pytorch_model.bin"))
             print(f"Model saved to {flow_model_dir}")
@@ -274,17 +245,21 @@ def main():
 
     # Print model info
     params_flow = flow_model.get_num_params()
-    print(f"\nEchoDiT model parameters:")
+    print("\nEchoDiT model parameters:")
     for k, v in params_flow.items():
-        print(f"  {k}: {v/1e6:.2f}M")
+        print(f"  {k}: {v / 1e6:.2f}M")
 
     # Apply layer freezing based on config
     # By default: freeze_text_encoder=False (text encoder IS trained)
     #             freeze_speaker_encoder=True (speaker encoder is NOT trained)
     print("\nApplying layer freezing configuration...")
     freeze_info = freeze_layers(flow_model, config)
-    print(f"  Text encoder training: {'DISABLED' if config.get('freeze_text_encoder', False) else 'ENABLED'}")
-    print(f"  Speaker encoder training: {'DISABLED' if config.get('freeze_speaker_encoder', True) else 'ENABLED'}")
+    print(
+        f"  Text encoder training: {'DISABLED' if config.get('freeze_text_encoder', False) else 'ENABLED'}"
+    )
+    print(
+        f"  Speaker encoder training: {'DISABLED' if config.get('freeze_speaker_encoder', True) else 'ENABLED'}"
+    )
     print(f"  Frozen parameters: {freeze_info['frozen_params'] / 1e6:.2f}M")
     print(f"  Trainable parameters: {freeze_info['trainable_params'] / 1e6:.2f}M")
     print(f"  Frozen ratio: {freeze_info['frozen_ratio']:.1%}")
@@ -292,12 +267,13 @@ def main():
     # Load DACVAE for validation (optional, frozen)
     dacvae = None
     if config.get("do_validation", False):
-        print("Loading DACVAE for validation...")
-        dacvae = DACVAE.load(config["dacvae_model"])
-        dacvae = dacvae.to(device)
-        dacvae.eval()
-        for param in dacvae.parameters():
-            param.requires_grad = False
+        dacvae = load_dacvae(
+            config["dacvae_model"],
+            backend=config.get("dacvae_backend", "bundled"),
+            device=device,
+            freeze=True,
+            expected_latent_size=config["dacvae_latent_dim"],
+        )
 
     # Check if running in distributed mode
     is_distributed = dist.is_available() and dist.is_initialized()
@@ -313,7 +289,7 @@ def main():
         # Download from HuggingFace
         is_main_process = not is_distributed or dist.get_rank() == 0
         if is_main_process:
-            print(f"Downloading TTS dataset with snapshot_download...")
+            print("Downloading TTS dataset with snapshot_download...")
             snapshot_download(
                 repo_id=tts_dataset_name,
                 repo_type="dataset",
@@ -331,9 +307,6 @@ def main():
 
     # Data collator
     data_collator = FlowMatchingDataCollator(pad_token=pad_token)
-
-    # Check if FSDP is enabled in config
-    use_fsdp = config.get("use_fsdp", False) and is_distributed
 
     # Set wandb environment variables for Trainer
     os.environ["WANDB_PROJECT"] = project_name

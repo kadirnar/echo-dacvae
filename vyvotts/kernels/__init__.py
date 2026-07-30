@@ -7,7 +7,6 @@ Override with environment variable:
 """
 
 import os
-import pathlib
 
 import torch
 import torch.nn.functional as F
@@ -16,20 +15,30 @@ import torch.nn.functional as F
 # Flash Attention 3 via `kernels` library
 # ---------------------------------------------------------------------------
 _HAS_FA3 = False
+_FA3_LOAD_ATTEMPTED = False
 _fa3_kernel = None
 _FA3_DTYPES = (torch.float16, torch.bfloat16)
 
-if os.environ.get("VYVO_USE_FA3") != "0":
+
+def _load_fa3_kernel():
+    """Load Flash Attention 3 on first use, never during package import."""
+    global _FA3_LOAD_ATTEMPTED, _HAS_FA3, _fa3_kernel, USING_FA3
+
+    if _FA3_LOAD_ATTEMPTED or os.environ.get("VYVO_USE_FA3") == "0":
+        return _fa3_kernel
+
+    _FA3_LOAD_ATTEMPTED = True
     try:
-        # Ensure HF Hub cache is writable
-        _hf_home = os.environ.get("HF_HOME", "")
-        if not _hf_home or not os.access(_hf_home, os.W_OK):
-            os.environ["HF_HOME"] = str(pathlib.Path.home() / ".cache" / "huggingface")
         from kernels import get_kernel
+
         _fa3_kernel = get_kernel("kernels-community/flash-attn3")
         _HAS_FA3 = True
     except Exception:
         _HAS_FA3 = False
+        _fa3_kernel = None
+
+    USING_FA3 = _HAS_FA3
+    return _fa3_kernel
 
 
 def flash_attention(q, k, v, attn_mask=None, is_causal=False):
@@ -50,14 +59,25 @@ def flash_attention(q, k, v, attn_mask=None, is_causal=False):
     Returns:
         [B, S, H, D]
     """
-    if _HAS_FA3 and attn_mask is None and q.dtype in _FA3_DTYPES:
-        return _fa3_kernel.flash_attn_func(
-            q, k, v, softmax_scale=None, causal=is_causal,
+    fa3_kernel = None
+    if attn_mask is None and q.dtype in _FA3_DTYPES:
+        fa3_kernel = _load_fa3_kernel()
+
+    if fa3_kernel is not None:
+        return fa3_kernel.flash_attn_func(
+            q,
+            k,
+            v,
+            softmax_scale=None,
+            causal=is_causal,
         )
     # SDPA fallback - transpose to BHSD format
     out = F.scaled_dot_product_attention(
-        q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2),
-        attn_mask=attn_mask, is_causal=is_causal,
+        q.transpose(1, 2),
+        k.transpose(1, 2),
+        v.transpose(1, 2),
+        attn_mask=attn_mask,
+        is_causal=is_causal,
     )
     return out.transpose(1, 2)
 

@@ -1,14 +1,18 @@
-import os
 import argparse
+import os
+import shutil
 import warnings
-import torch
-import torch.distributed as dist
+
 import numpy as np
 import tiktoken
-from datasets import load_dataset, Dataset, concatenate_datasets
-from tqdm import tqdm
+import torch
+import torch.distributed as dist
 import torchaudio
-from vyvotts.dacvae import DACVAE
+from datasets import Dataset, concatenate_datasets, load_dataset, load_from_disk
+from tqdm import tqdm
+
+from vyvotts.dacvae import DACVAE_BACKENDS, load_dacvae
+from vyvotts.tokenization import encode_tts_text
 
 # Suppress audio decoding warnings
 warnings.filterwarnings("ignore", category=UserWarning, module="torchaudio")
@@ -41,27 +45,21 @@ class DataPreparer:
         self,
         dacvae_model: str = "facebook/dacvae-watermarked",
         device: str = "cuda",
+        dacvae_backend: str = "bundled",
     ):
         self.device = device
 
-        # Load DACVAE
-        print(f"Loading DACVAE: {dacvae_model}")
-        self.dacvae = DACVAE.load(dacvae_model)
-        self.dacvae = self.dacvae.to(device)
-        self.dacvae.eval()
+        self.dacvae = load_dacvae(
+            dacvae_model,
+            backend=dacvae_backend,
+            device=device,
+        )
 
         self.sample_rate = self.dacvae.sample_rate  # 48000
 
         # Setup tiktoken tokenizer
         print("Setting up tiktoken tokenizer...")
         self.tokenizer = tiktoken.get_encoding("cl100k_base")
-
-        # Special tokens (must match training config)
-        self.tokeniser_length = 100277
-        self.start_of_human = 100282
-        self.end_of_human = 100283
-        self.start_of_ai = 100284
-        self.start_of_speech = 100280
 
     @torch.no_grad()
     def extract_latents(self, audio: np.ndarray, sr: int) -> np.ndarray:
@@ -89,19 +87,7 @@ class DataPreparer:
 
     def tokenize_text(self, text: str) -> list:
         """Tokenize text and add special tokens for TTS."""
-        # Tokenize with tiktoken
-        text_tokens = self.tokenizer.encode(text)
-
-        # Add special tokens: <human>text</human><ai><speech>
-        conditioning_ids = (
-            [self.start_of_human]
-            + text_tokens
-            + [self.end_of_human]
-            + [self.start_of_ai]
-            + [self.start_of_speech]
-        )
-
-        return conditioning_ids
+        return encode_tts_text(text, self.tokenizer)
 
     def process_example(self, example: dict) -> dict:
         """Process a single example."""
@@ -118,7 +104,11 @@ class DataPreparer:
                 return None
 
             # Get text
-            text = example.get("text", "") or example.get("transcript", "") or example.get("sentence", "")
+            text = (
+                example.get("text", "")
+                or example.get("transcript", "")
+                or example.get("sentence", "")
+            )
             if not text:
                 return None
 
@@ -170,13 +160,20 @@ def main():
         default="facebook/dacvae-watermarked",
         help="DACVAE model to use",
     )
+    parser.add_argument(
+        "--dacvae_backend",
+        choices=DACVAE_BACKENDS,
+        default="bundled",
+        help="DACVAE implementation to use (default: bundled)",
+    )
     args = parser.parse_args()
 
     # Setup distributed
     local_rank, world_size, is_distributed = setup_distributed()
+    rank = dist.get_rank() if is_distributed else 0
     device = f"cuda:{local_rank}" if torch.cuda.is_available() else "cpu"
 
-    is_main = local_rank == 0
+    is_main = rank == 0
 
     if is_main:
         print("=" * 80)
@@ -201,11 +198,15 @@ def main():
         print(f"Dataset size: {len(ds)} samples")
 
     # Initialize preparer
-    preparer = DataPreparer(dacvae_model=args.dacvae_model, device=device)
+    preparer = DataPreparer(
+        dacvae_model=args.dacvae_model,
+        dacvae_backend=args.dacvae_backend,
+        device=device,
+    )
 
     # Split dataset for distributed processing
     if is_distributed:
-        indices = list(range(local_rank, len(ds), world_size))
+        indices = list(range(rank, len(ds), world_size))
         ds_shard = ds.select(indices)
         if is_main:
             print(f"Processing {len(ds_shard)} samples on each GPU")
@@ -217,7 +218,7 @@ def main():
     skipped_count = 0
 
     # Use index-based iteration to handle corrupted audio files
-    iterator = tqdm(range(len(ds_shard)), desc=f"GPU {local_rank}", disable=not is_main)
+    iterator = tqdm(range(len(ds_shard)), desc=f"Rank {rank}", disable=not is_main)
     for i in iterator:
         try:
             example = ds_shard[i]
@@ -230,7 +231,7 @@ def main():
             # Skip corrupted/unreadable audio files
             skipped_count += 1
             if skipped_count <= 10:  # Only print first 10 errors
-                print(f"\n[GPU {local_rank}] Skipping sample {i}: {type(e).__name__}: {str(e)[:100]}")
+                print(f"\n[Rank {rank}] Skipping sample {i}: {type(e).__name__}: {str(e)[:100]}")
             elif skipped_count == 11:
                 print(f"\n[GPU {local_rank}] Suppressing further error messages...")
             continue
@@ -238,12 +239,12 @@ def main():
     if is_main:
         print(f"\nSkipped {skipped_count} corrupted/invalid samples")
 
-    print(f"\n[GPU {local_rank}] Processed {len(processed_examples)} examples, skipped {skipped_count}")
+    print(f"\n[Rank {rank}] Processed {len(processed_examples)} examples, skipped {skipped_count}")
 
     # Gather results from all GPUs
     if is_distributed:
         # Save shard to temp file
-        shard_path = f"{args.output_dir}_shard_{local_rank}"
+        shard_path = f"{args.output_dir}_shard_{rank}"
         shard_ds = Dataset.from_list(processed_examples)
         shard_ds.save_to_disk(shard_path)
 
@@ -255,7 +256,7 @@ def main():
             all_datasets = []
             for rank in range(world_size):
                 shard_path = f"{args.output_dir}_shard_{rank}"
-                shard_ds = Dataset.load_from_disk(shard_path)
+                shard_ds = load_from_disk(shard_path)
                 all_datasets.append(shard_ds)
                 print(f"  Loaded shard {rank}: {len(shard_ds)} samples")
 
@@ -268,7 +269,6 @@ def main():
             final_ds.save_to_disk(args.output_dir)
 
             # Cleanup temp files
-            import shutil
             for rank in range(world_size):
                 shard_path = f"{args.output_dir}_shard_{rank}"
                 if os.path.exists(shard_path):
@@ -290,8 +290,8 @@ def main():
         print("\n" + "=" * 80)
         print("Data preparation complete!")
         print("=" * 80)
-        print(f"\nNext step: Run fine-tuning with:")
-        print(f"  python -m vyvotts.finetune")
+        print("\nNext step: Run fine-tuning with:")
+        print("  python -m vyvotts.finetune")
 
 
 if __name__ == "__main__":

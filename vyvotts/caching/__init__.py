@@ -18,7 +18,6 @@ Usage:
 """
 
 from dataclasses import dataclass
-from typing import Optional, List
 
 import torch
 
@@ -32,8 +31,8 @@ class VelocityPredictor:
 
     def __init__(self, order: int = 1):
         self.order = order
-        self.v_prev: Optional[torch.Tensor] = None
-        self.v_last: Optional[torch.Tensor] = None
+        self.v_prev: torch.Tensor | None = None
+        self.v_last: torch.Tensor | None = None
 
     def reset(self):
         self.v_prev = None
@@ -56,7 +55,7 @@ class VelocityPredictor:
 class SCMContext:
     """Tracks SCM state across ODE steps."""
 
-    mask: List[int]  # 1=compute, 0=cache (from cache_dit.steps_mask)
+    mask: list[int]  # 1=compute, 0=cache (from cache_dit.steps_mask)
     predictor: VelocityPredictor
 
     # Statistics

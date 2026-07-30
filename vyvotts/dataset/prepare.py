@@ -1,19 +1,26 @@
 import os
-import warnings
-import shutil
 import random
+import shutil
+import warnings
 from collections import defaultdict
+from datetime import timedelta
 
-import torch
-import torch.distributed as dist
 import numpy as np
 import tiktoken
+import torch
+import torch.distributed as dist
 import torchaudio.transforms as T
-from datasets import load_dataset, Dataset, concatenate_datasets, load_from_disk
-from tqdm import tqdm
+from datasets import Dataset, concatenate_datasets, load_dataset, load_from_disk
 from huggingface_hub import snapshot_download
+from tqdm import tqdm
 
-from vyvotts.dacvae import DACVAE
+from vyvotts.dacvae import load_dacvae
+from vyvotts.tokenization import (
+    PAD_TOKEN,
+    START_OF_TEXT,
+    TOKENIZER_LENGTH,
+    encode_tts_text,
+)
 
 # Suppress warnings
 warnings.filterwarnings("ignore", category=UserWarning, module="torchaudio")
@@ -27,6 +34,7 @@ DATASET_NAME = "username/dataset-name"  # HuggingFace dataset name
 OUTPUT_DIR = "/scratch/huggingface/dataset-dacvae_tokenized"
 SPLIT = "train"
 DACVAE_MODEL = "facebook/dacvae-watermarked"
+DACVAE_BACKEND = "bundled"
 MAX_SAMPLES = None  # Set to a number to limit samples, None for all
 PUSH_TO_HUB = None  # Set to "username/repo-name" to push, None to skip
 
@@ -35,51 +43,6 @@ USE_SPEAKER_ID = True  # Enable speaker-ID based training
 SPEAKER_ID_COLUMN = "speaker_id"  # Column name for speaker ID
 MAX_SPEAKER_REF_SECONDS = 120  # Max speaker reference duration (2 minutes)
 # =============================================================================
-
-
-# Tokenization constants
-TOKENIZER_LENGTH = 100277  # tiktoken cl100k_base vocab size
-START_OF_TEXT = TOKENIZER_LENGTH + 1
-END_OF_TEXT = TOKENIZER_LENGTH + 2
-START_OF_SPEECH = TOKENIZER_LENGTH + 3
-END_OF_SPEECH = TOKENIZER_LENGTH + 4
-START_OF_HUMAN = TOKENIZER_LENGTH + 5
-END_OF_HUMAN = TOKENIZER_LENGTH + 6
-START_OF_AI = TOKENIZER_LENGTH + 7
-END_OF_AI = TOKENIZER_LENGTH + 8
-PAD_TOKEN = TOKENIZER_LENGTH + 9
-
-# Emotion/Expression Tags (for fine-tuning expressive TTS)
-EMOTION_TAGS = {
-    "<laugh>": TOKENIZER_LENGTH + 10,
-    "<chuckle>": TOKENIZER_LENGTH + 11,
-    "<sigh>": TOKENIZER_LENGTH + 12,
-    "<gasp>": TOKENIZER_LENGTH + 13,
-    "<cough>": TOKENIZER_LENGTH + 14,
-    "<clear_throat>": TOKENIZER_LENGTH + 15,
-    "<sniffle>": TOKENIZER_LENGTH + 16,
-    "<groan>": TOKENIZER_LENGTH + 17,
-    "<yawn>": TOKENIZER_LENGTH + 18,
-    "<cry>": TOKENIZER_LENGTH + 19,
-    "<sob>": TOKENIZER_LENGTH + 20,
-    "<scream>": TOKENIZER_LENGTH + 21,
-    "<whisper>": TOKENIZER_LENGTH + 22,
-    "<shout>": TOKENIZER_LENGTH + 23,
-    "<mumble>": TOKENIZER_LENGTH + 24,
-    "<hum>": TOKENIZER_LENGTH + 25,
-    "<sing>": TOKENIZER_LENGTH + 26,
-    "<breath>": TOKENIZER_LENGTH + 27,
-    "<exhale>": TOKENIZER_LENGTH + 28,
-    "<inhale>": TOKENIZER_LENGTH + 29,
-    "<pause>": TOKENIZER_LENGTH + 30,
-    "<silence>": TOKENIZER_LENGTH + 31,
-    "<applause>": TOKENIZER_LENGTH + 32,
-    "<music>": TOKENIZER_LENGTH + 33,
-    "<noise>": TOKENIZER_LENGTH + 34,
-}
-
-# Total vocab size including all special tokens
-TOTAL_VOCAB_SIZE = TOKENIZER_LENGTH + 35  # Base + 10 special + 25 emotion tags
 
 
 def setup_distributed():
@@ -93,7 +56,7 @@ def setup_distributed():
         torch.cuda.set_device(local_rank)
         dist.init_process_group(
             backend="nccl",
-            timeout=torch.distributed.timedelta(hours=2)
+            timeout=timedelta(hours=2),
         )
 
         return local_rank, world_size, True
@@ -110,14 +73,21 @@ def cleanup_distributed():
 class DatasetPreparer:
     """Prepares standard text/audio datasets for VyvoTTS training."""
 
-    def __init__(self, dacvae_model: str, device: str, max_speaker_ref_seconds: int = 120):
+    def __init__(
+        self,
+        dacvae_model: str,
+        device: str,
+        max_speaker_ref_seconds: int = 120,
+        dacvae_backend: str = "bundled",
+    ):
         self.device = device
         self.max_speaker_ref_seconds = max_speaker_ref_seconds
 
-        print(f"Loading DACVAE: {dacvae_model}")
-        self.dacvae = DACVAE.load(dacvae_model)
-        self.dacvae = self.dacvae.to(device)
-        self.dacvae.eval()
+        self.dacvae = load_dacvae(
+            dacvae_model,
+            backend=dacvae_backend,
+            device=device,
+        )
         self.sample_rate = self.dacvae.sample_rate
         self.max_speaker_ref_samples = max_speaker_ref_seconds * self.sample_rate
 
@@ -203,35 +173,7 @@ class DatasetPreparer:
             "Hello <laugh> how are you?" ->
             [START_OF_HUMAN, ..hello tokens.., LAUGH_TOKEN, ..how are you tokens.., END_OF_HUMAN, START_OF_AI, START_OF_SPEECH]
         """
-        import re
-
-        # Build regex pattern for all emotion tags
-        emotion_pattern = '|'.join(re.escape(tag) for tag in EMOTION_TAGS.keys())
-        pattern = f'({emotion_pattern})'
-
-        # Split text by emotion tags, keeping the tags
-        parts = re.split(pattern, text)
-
-        token_ids = []
-        for part in parts:
-            if not part:
-                continue
-            if part in EMOTION_TAGS:
-                # Add emotion tag as special token
-                token_ids.append(EMOTION_TAGS[part])
-            else:
-                # Encode regular text
-                encoded = self.tokenizer.encode(part)
-                token_ids.extend(encoded)
-
-        conditioning_ids = (
-            [START_OF_HUMAN]
-            + token_ids
-            + [END_OF_HUMAN]
-            + [START_OF_AI]
-            + [START_OF_SPEECH]
-        )
-        return conditioning_ids
+        return encode_tts_text(text, self.tokenizer)
 
     def process_sample(self, sample: dict, speaker_ref_audio: list = None) -> dict:
         """
@@ -259,12 +201,7 @@ class DatasetPreparer:
             if len(audio) == 0:
                 return None
 
-            text = (
-                sample.get("text") or
-                sample.get("transcript") or
-                sample.get("sentence") or
-                ""
-            )
+            text = sample.get("text") or sample.get("transcript") or sample.get("sentence") or ""
 
             if not text:
                 return None
@@ -298,11 +235,13 @@ def prepare_dataset(
     use_speaker_id: bool = False,
     speaker_id_column: str = "speaker_id",
     max_speaker_ref_seconds: int = 120,
+    dacvae_backend: str = "bundled",
 ):
     """Prepare a HuggingFace dataset with distributed processing support."""
     local_rank, world_size, is_distributed = setup_distributed()
+    rank = dist.get_rank() if is_distributed else 0
     device = f"cuda:{local_rank}" if torch.cuda.is_available() else "cpu"
-    is_main = local_rank == 0
+    is_main = rank == 0
 
     if is_main:
         print("=" * 80)
@@ -337,6 +276,7 @@ def prepare_dataset(
         dacvae_model=dacvae_model,
         device=device,
         max_speaker_ref_seconds=max_speaker_ref_seconds,
+        dacvae_backend=dacvae_backend,
     )
 
     if is_main:
@@ -357,10 +297,12 @@ def prepare_dataset(
         if is_main:
             print(f"Found {len(speaker_to_indices)} unique speakers")
             speaker_counts = [len(v) for v in speaker_to_indices.values()]
-            print(f"Samples per speaker: min={min(speaker_counts)}, max={max(speaker_counts)}, avg={np.mean(speaker_counts):.1f}")
+            print(
+                f"Samples per speaker: min={min(speaker_counts)}, max={max(speaker_counts)}, avg={np.mean(speaker_counts):.1f}"
+            )
 
     if is_distributed:
-        indices = list(range(local_rank, len(ds), world_size))
+        indices = list(range(rank, len(ds), world_size))
         ds_shard = ds.select(indices)
         # Map original indices for speaker reference lookup
         shard_to_original = {i: indices[i] for i in range(len(indices))}
@@ -371,7 +313,7 @@ def prepare_dataset(
     processed_examples = []
     skipped_count = 0
 
-    iterator = tqdm(range(len(ds_shard)), desc=f"GPU {local_rank}", disable=not is_main)
+    iterator = tqdm(range(len(ds_shard)), desc=f"Rank {rank}", disable=not is_main)
     for i in iterator:
         try:
             example = ds_shard[i]
@@ -384,8 +326,7 @@ def prepare_dataset(
                 if speaker_id is not None and speaker_id in speaker_to_indices:
                     # Get other samples from same speaker (excluding current)
                     same_speaker_indices = [
-                        idx for idx in speaker_to_indices[speaker_id]
-                        if idx != original_idx
+                        idx for idx in speaker_to_indices[speaker_id] if idx != original_idx
                     ]
 
                     if same_speaker_indices:
@@ -411,10 +352,10 @@ def prepare_dataset(
             skipped_count += 1
             continue
 
-    print(f"[GPU {local_rank}] Processed {len(processed_examples)}, skipped {skipped_count}")
+    print(f"[Rank {rank}] Processed {len(processed_examples)}, skipped {skipped_count}")
 
     if is_distributed:
-        shard_path = f"{output_dir}_shard_{local_rank}"
+        shard_path = f"{output_dir}_shard_{rank}"
         shard_ds = Dataset.from_list(processed_examples)
         shard_ds.save_to_disk(shard_path)
 
@@ -453,13 +394,15 @@ def prepare_dataset(
 
     if is_main:
         print(f"\nDataset saved to: {output_dir}")
-        print(f"\nDataset columns:")
-        print(f"  - latents: DACVAE encoded audio")
-        print(f"  - conditioning_ids: Tokenized text with special tokens")
+        print("\nDataset columns:")
+        print("  - latents: DACVAE encoded audio")
+        print("  - conditioning_ids: Tokenized text with special tokens")
         if use_speaker_id:
-            print(f"  - speaker_latents: DACVAE encoded speaker reference (up to {max_speaker_ref_seconds}s)")
-        print(f"\nTokenizer info:")
-        print(f"  Tokenizer: tiktoken cl100k_base")
+            print(
+                f"  - speaker_latents: DACVAE encoded speaker reference (up to {max_speaker_ref_seconds}s)"
+            )
+        print("\nTokenizer info:")
+        print("  Tokenizer: tiktoken cl100k_base")
         print(f"  Vocab size: {TOKENIZER_LENGTH}")
         print(f"  Special tokens: {START_OF_TEXT} to {PAD_TOKEN}")
 
@@ -472,6 +415,7 @@ if __name__ == "__main__":
         output_dir=OUTPUT_DIR,
         split=SPLIT,
         dacvae_model=DACVAE_MODEL,
+        dacvae_backend=DACVAE_BACKEND,
         max_samples=MAX_SAMPLES,
         push_to_hub=PUSH_TO_HUB,
         use_speaker_id=USE_SPEAKER_ID,

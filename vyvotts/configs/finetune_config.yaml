@@ -26,6 +26,7 @@ finetune_mode: "full"          # "full", "lora", "adapter" (lora/adapter not imp
 # ============================================================================
 
 dacvae_model: "facebook/dacvae-watermarked"
+dacvae_backend: "bundled"  # "bundled", "fast", or "auto"
 dacvae_latent_dim: 128
 
 model_size: 1024

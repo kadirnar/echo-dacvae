@@ -7,8 +7,9 @@
 
 # DACVAE Configuration
 dacvae_model: "facebook/dacvae-watermarked"
+dacvae_backend: "bundled"  # "bundled", "fast", or "auto"
 dacvae_latent_dim: 128  # Actual DACVAE latent dimension (verified from data)
-dacvae_sample_rate: 44100
+dacvae_sample_rate: 48000
 
 # EchoDiT Main Model (~1B parameters)
 model_size: 1024           # Main model hidden dimension
