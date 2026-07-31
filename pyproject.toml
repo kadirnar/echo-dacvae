@@ -55,6 +55,9 @@ train = [
 fast-dacvae = [
     "fast-dacvae @ git+https://github.com/kadirnar/fast-dacvae.git@406f2e5c803927ef18cc9bbe38d715e5417459b9",
 ]
+turbo = [
+    "cache-dit>=1.5,<2",
+]
 dev = [
     "build",
     "ruff",

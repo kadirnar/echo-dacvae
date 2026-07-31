@@ -5,9 +5,6 @@
 Vyvo Turbo is an experimental Python library for text-to-speech generation with
 EchoDiT, flow matching, and DACVAE audio latents.
 
-> The repository does not include an EchoDiT checkpoint. Model configuration
-> and checkpoint dimensions must match.
-
 ## Install
 
 Requirements: Python 3.10+, PyTorch, and an NVIDIA CUDA GPU for training.
@@ -23,8 +20,10 @@ Optional packages:
 ```bash
 pip install -e ".[train]"        # dataset and training tools
 pip install -e ".[fast-dacvae]" # accelerated DACVAE backend
+pip install -e ".[turbo]"       # Cache-DiT acceleration
 ```
 
+The `turbo` extra uses Cache-DiT 1.5 and requires PyTorch 2.7.1 or newer.
 Vyvo Turbo is used through its Python API and does not install CLI commands.
 
 ## Generate speech
@@ -49,11 +48,15 @@ require `HF_TOKEN` or `hf auth login`.
 
 Available profiles:
 
-| Profile | Solver | Steps |
-| --- | --- | ---: |
-| `quality` | Heun | 50 |
-| `balanced` | Euler | 32 |
-| `fast` | Euler | 16 |
+| Profile | Solver | Steps | Optimization |
+| --- | --- | ---: | --- |
+| `quality` | Heun | 50 | None |
+| `balanced` | Euler | 32 | None |
+| `fast` | Euler | 16 | None |
+| `turbo` | Euler | 16 | Cache-DiT DBCache + DMD |
+
+`turbo` keeps the same 16 Euler steps as `fast`. Cache-DiT DBCache and DMD reduce
+scheduled middle-block computations; actual latency depends on the GPU and input.
 
 ## Voice cloning
 

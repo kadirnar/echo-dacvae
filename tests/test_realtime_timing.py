@@ -1,6 +1,8 @@
 """Tests for synchronized realtime timing fields."""
 
 import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
 
 import torch
 
@@ -24,10 +26,12 @@ class ConstantVelocityModel(torch.nn.Module):
 
 
 class RealtimeTimingTest(unittest.TestCase):
-    def test_reports_first_step_and_first_audio(self):
+    @staticmethod
+    def create_runtime() -> RealtimeTTSInference:
         tts = RealtimeTTSInference.__new__(RealtimeTTSInference)
         tts.device = torch.device("cpu")
-        tts.cache_mode = "none"
+        tts.cache_mode = None
+        tts.compile_model = False
         tts.latent_size = 2
         tts.frame_rate = 4
         tts.sample_rate = 16
@@ -36,6 +40,11 @@ class RealtimeTimingTest(unittest.TestCase):
         tts.supports_voice_cloning = False
         tts.flow_model = ConstantVelocityModel()
         tts._decode = lambda latents: torch.zeros(1, 1, latents.shape[-1] * 4)
+        return tts
+
+    def test_reports_first_step_and_first_audio(self):
+        tts = self.create_runtime()
+        tts.cache_mode = "none"
 
         audio, timings = tts.synthesize_fast(
             "test",
@@ -52,6 +61,101 @@ class RealtimeTimingTest(unittest.TestCase):
         self.assertIn("ttfa", timings)
         self.assertLessEqual(timings["ttft"], timings["ttfa"])
         self.assertEqual(timings["total"], timings["ttfa"])
+
+    def test_constructor_rejects_compile_with_explicit_cache_dit(self):
+        with self.assertRaisesRegex(ValueError, "cannot be enabled together"):
+            RealtimeTTSInference(compile_model=True, cache_mode="cache_dit")
+
+    def test_turbo_profile_uses_block_cache_at_the_same_step_count(self):
+        tts = self.create_runtime()
+        captured = {}
+
+        class FakeCacheDiTSession:
+            def __init__(self, model, *, num_steps):
+                captured["model"] = model
+                captured["session_steps"] = num_steps
+                self.stats = SimpleNamespace(
+                    version="1.5.0",
+                    cached_steps=5,
+                    executed_steps=num_steps,
+                    cache_ratio=5 / num_steps,
+                    baseline_block_calls=num_steps * 24,
+                    estimated_block_calls=num_steps * 24 - 5 * 16,
+                    block_work_reduction=(5 * 16) / (num_steps * 24),
+                )
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc, traceback):
+                del exc_type, exc, traceback
+
+        def fake_sample(**kwargs):
+            captured["solver_steps"] = kwargs["num_steps"]
+            captured["solver"] = kwargs["solver"]
+            captured["scm_ctx"] = kwargs["scm_ctx"]
+            captured["fuse_cfg_branches"] = kwargs["fuse_cfg_branches"]
+            return torch.zeros(kwargs["latent_shape"])
+
+        with (
+            patch("vyvotts.inference_realtime.CacheDiTSession", FakeCacheDiTSession),
+            patch("vyvotts.inference_realtime.ODESolver.sample", side_effect=fake_sample),
+            patch("vyvotts.inference_realtime.create_scm_context") as legacy_cache,
+        ):
+            _, timings = tts.synthesize_fast(
+                "test",
+                config=tts.generation_profile("turbo"),
+                duration=1.5,
+                return_timing=True,
+            )
+
+        self.assertEqual(captured["session_steps"], 16)
+        self.assertEqual(captured["solver_steps"], 16)
+        self.assertEqual(captured["solver"], "euler")
+        self.assertIsNone(captured["scm_ctx"])
+        self.assertTrue(captured["fuse_cfg_branches"])
+        legacy_cache.assert_not_called()
+        self.assertEqual(timings["cached_steps"], 5.0)
+        self.assertEqual(timings["total_steps"], 16.0)
+        self.assertLess(timings["estimated_block_calls"], timings["baseline_block_calls"])
+
+    def test_cache_dit_override_rejects_the_fast_profiles_cfg_window(self):
+        tts = self.create_runtime()
+
+        with self.assertRaisesRegex(ValueError, "fixed CFG batch"):
+            tts.synthesize_fast(
+                "test",
+                config=tts.generation_profile("fast"),
+                cache_mode="cache_dit",
+                duration=1.5,
+            )
+
+    def test_explicit_none_allows_overriding_the_turbo_solver(self):
+        tts = self.create_runtime()
+        captured = {}
+
+        def fake_sample(**kwargs):
+            captured["solver"] = kwargs["solver"]
+            return torch.zeros(kwargs["latent_shape"])
+
+        class UnexpectedCacheSession:
+            def __init__(self, *args, **kwargs):
+                del args, kwargs
+                raise AssertionError("Cache-DiT session should not be created")
+
+        with (
+            patch("vyvotts.inference_realtime.ODESolver.sample", side_effect=fake_sample),
+            patch("vyvotts.inference_realtime.CacheDiTSession", UnexpectedCacheSession),
+        ):
+            tts.synthesize_fast(
+                "test",
+                config=tts.generation_profile("turbo"),
+                cache_mode="none",
+                solver="heun",
+                duration=1.5,
+            )
+
+        self.assertEqual(captured["solver"], "heun")
 
 
 if __name__ == "__main__":

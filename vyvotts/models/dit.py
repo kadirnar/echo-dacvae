@@ -424,8 +424,10 @@ class DiTBlock(nn.Module):
         speaker_model_size: int,
         speaker_patch_size: int,
         adaln_rank: int,
+        layer_index: int = 0,
     ):
         super().__init__()
+        self.layer_index = layer_index
         self.attention = JointAttention(
             model_size=model_size,
             num_heads=num_heads,
@@ -447,11 +449,41 @@ class DiTBlock(nn.Module):
         text_mask: torch.Tensor,
         speaker_mask: torch.Tensor,
         freqs_cis: torch.Tensor,
-        kv_cache_text: tuple[torch.Tensor, torch.Tensor],
-        kv_cache_speaker: tuple[torch.Tensor, torch.Tensor],
+        kv_cache_text: list[tuple[torch.Tensor, torch.Tensor]] | tuple[torch.Tensor, torch.Tensor],
+        kv_cache_speaker: list[tuple[torch.Tensor, torch.Tensor]]
+        | tuple[torch.Tensor, torch.Tensor],
         start_pos: int | None,
-        kv_cache_latent: tuple[torch.Tensor, torch.Tensor] | None,
+        kv_cache_latent: list[tuple[torch.Tensor, torch.Tensor]]
+        | tuple[torch.Tensor, torch.Tensor]
+        | None,
+        *,
+        hidden_states: torch.Tensor | None = None,
     ) -> torch.Tensor:
+        """Run one layer using its own entries from the shared KV caches.
+
+        Cache-DiT temporarily replaces ``EchoDiT.blocks`` with one grouped
+        block. Passing the full cache lists through that group keeps every
+        original layer paired with its own text, speaker, and latent KV state.
+
+        ``hidden_states`` is a Pattern 3 signature marker. The grouped wrapper
+        forwards that tensor positionally, preserving the existing ``x`` API.
+        """
+        if hidden_states is not None:
+            raise TypeError("Pass the hidden state as the first argument or with x=.")
+        layer_kv_text = (
+            kv_cache_text[self.layer_index] if isinstance(kv_cache_text, list) else kv_cache_text
+        )
+        layer_kv_speaker = (
+            kv_cache_speaker[self.layer_index]
+            if isinstance(kv_cache_speaker, list)
+            else kv_cache_speaker
+        )
+        layer_kv_latent = (
+            kv_cache_latent[self.layer_index]
+            if isinstance(kv_cache_latent, list)
+            else kv_cache_latent
+        )
+
         # Attention with AdaLN
         x_norm, attention_gate = self.attention_adaln(x, cond_embed)
         x = x + attention_gate * self.attention(
@@ -459,10 +491,10 @@ class DiTBlock(nn.Module):
             text_mask,
             speaker_mask,
             freqs_cis,
-            kv_cache_text,
-            kv_cache_speaker,
+            layer_kv_text,
+            layer_kv_speaker,
             start_pos,
-            kv_cache_latent,
+            layer_kv_latent,
         )
 
         # MLP with AdaLN
@@ -686,6 +718,7 @@ class EchoDiT(nn.Module):
                 speaker_model_size=speaker_model_size,
                 speaker_patch_size=speaker_patch_size,
                 adaln_rank=adaln_rank,
+                layer_index=i,
             )
             self.blocks.append(block)
 
@@ -745,17 +778,17 @@ class EchoDiT(nn.Module):
         x = self.in_proj(x)
 
         # Apply DiT blocks
-        for i, block in enumerate(self.blocks):
+        for block in self.blocks:
             x = block(
-                x=x,
+                x,
                 cond_embed=cond_embed,
                 text_mask=text_mask,
                 speaker_mask=speaker_mask,
                 freqs_cis=freqs_cis,
-                kv_cache_text=kv_cache_text[i],
-                kv_cache_speaker=kv_cache_speaker[i],
+                kv_cache_text=kv_cache_text,
+                kv_cache_speaker=kv_cache_speaker,
                 start_pos=start_pos,
-                kv_cache_latent=kv_cache_latent[i] if kv_cache_latent is not None else None,
+                kv_cache_latent=kv_cache_latent,
             )
 
         # Output projection

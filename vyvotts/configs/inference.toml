@@ -22,6 +22,7 @@ precision = "fp32"
 [profiles.quality]
 num_steps = 50
 solver = "heun"
+cache_mode = "none"
 cfg_scale = 2.0
 cfg_mode = "independent"
 cfg_scale_text = 2.5
@@ -36,6 +37,7 @@ target_latent_std = 0.74
 [profiles.balanced]
 num_steps = 32
 solver = "euler"
+cache_mode = "none"
 cfg_scale = 2.0
 cfg_mode = "independent"
 cfg_scale_text = 2.5
@@ -50,12 +52,28 @@ target_latent_std = 0.74
 [profiles.fast]
 num_steps = 16
 solver = "euler"
+cache_mode = "none"
 cfg_scale = 2.0
 cfg_mode = "independent"
 cfg_scale_text = 2.5
 cfg_scale_speaker = 2.0
 cfg_min_t = 0.15
 cfg_max_t = 0.95
+initial_noise_scale = 0.92
+temporal_rescale_k = 1.05
+temporal_rescale_sigma = 2.5
+target_latent_std = 0.74
+
+[profiles.turbo]
+num_steps = 16
+solver = "euler"
+cache_mode = "cache_dit"
+cfg_scale = 2.0
+cfg_mode = "independent"
+cfg_scale_text = 2.5
+cfg_scale_speaker = 2.0
+cfg_min_t = 0.0
+cfg_max_t = 1.0
 initial_noise_scale = 0.92
 temporal_rescale_k = 1.05
 temporal_rescale_sigma = 2.5

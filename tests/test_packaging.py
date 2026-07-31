@@ -44,6 +44,14 @@ class PackagingMetadataTest(unittest.TestCase):
     def test_package_does_not_install_commands(self):
         self.assertNotIn("scripts", self.metadata["project"])
 
+    def test_cache_dit_is_an_optional_turbo_dependency(self):
+        project = self.metadata["project"]
+
+        self.assertFalse(
+            any(dependency.startswith("cache-dit") for dependency in project["dependencies"])
+        )
+        self.assertEqual(project["optional-dependencies"]["turbo"], ["cache-dit>=1.5,<2"])
+
     def test_yaml_and_toml_configs_are_package_data(self):
         package_data = self.metadata["tool"]["setuptools"]["package-data"]["vyvotts"]
 

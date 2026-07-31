@@ -22,7 +22,11 @@ from vyvotts.checkpoint import (
     MAIN_MODEL_REVISION,
     resolve_flow_checkpoint,
 )
-from vyvotts.configuration import GenerationConfig, load_inference_settings
+from vyvotts.configuration import (
+    GenerationConfig,
+    load_inference_settings,
+    validate_cache_dit_options,
+)
 from vyvotts.dacvae import DACVAE_BACKENDS
 from vyvotts.inference_realtime import RealtimeTTSInference
 
@@ -87,7 +91,7 @@ def run_benchmark(
     seed: int = 1234,
     compile_model: bool = False,
     base_weights: bool = False,
-    cache_mode: str = "none",
+    cache_mode: str | None = None,
     output: str | Path = "benchmark_results.json",
     save_audio: str | Path | None = None,
 ) -> dict[str, object]:
@@ -106,24 +110,37 @@ def run_benchmark(
         raise ValueError(
             f"Unknown DACVAE backend {dacvae_backend!r}; expected one of {DACVAE_BACKENDS}."
         )
-    if cache_mode not in ("none", "fast", "ultra"):
-        raise ValueError("cache_mode must be one of: 'none', 'fast', or 'ultra'.")
+    if cache_mode not in (None, "none", "cache_dit", "fast", "ultra"):
+        raise ValueError(
+            "cache_mode must be one of: None, 'none', 'cache_dit', 'fast', or 'ultra'."
+        )
 
     requested_checkpoint = str(checkpoint)
     requested_dacvae_model = str(dacvae_model)
     output_path = Path(output)
     save_audio_path = Path(save_audio) if save_audio is not None else None
 
-    config = (
-        load_inference_settings()
-        .profile(profile)
-        .with_overrides(
-            num_steps=num_steps,
-            solver=solver,
-            cfg_scale=cfg_scale,
-            cfg_mode=cfg_mode,
-        )
+    profile_config = load_inference_settings().profile(profile)
+    effective_cache_mode = cache_mode if cache_mode is not None else profile_config.cache_mode
+    config_cache_mode = (
+        effective_cache_mode if effective_cache_mode in ("none", "cache_dit") else "none"
     )
+    config = profile_config.with_overrides(
+        num_steps=num_steps,
+        solver=solver,
+        cfg_scale=cfg_scale,
+        cfg_mode=cfg_mode,
+        cache_mode=config_cache_mode,
+    )
+    if effective_cache_mode == "cache_dit":
+        validate_cache_dit_options(
+            num_steps=config.num_steps,
+            solver=config.solver,
+            cfg_scale=config.cfg_scale,
+            cfg_mode=config.cfg_mode,
+            cfg_min_t=config.cfg_min_t,
+            cfg_max_t=config.cfg_max_t,
+        )
 
     checkpoint_path = resolve_flow_checkpoint(
         requested_checkpoint,
@@ -197,6 +214,16 @@ def run_benchmark(
         "total",
     )
     summary = {name: summarize([float(run[name]) for run in measurements]) for name in timing_names}
+    for name in (
+        "cached_steps",
+        "total_steps",
+        "cache_ratio",
+        "baseline_block_calls",
+        "estimated_block_calls",
+        "block_work_reduction",
+    ):
+        if measurements and all(name in run for run in measurements):
+            summary[name] = summarize([float(run[name]) for run in measurements])
 
     source_hashes = package_source_hashes(Path(__file__).parent)
 
@@ -249,7 +276,7 @@ def run_benchmark(
         tts.save_audio(audio, str(save_audio_path))
 
     result = {
-        "schema_version": 2,
+        "schema_version": 3,
         "created_at": datetime.now(timezone.utc).isoformat(),
         "definitions": {
             "ttft": (
@@ -305,10 +332,20 @@ def run_benchmark(
             "target_latent_std": config.target_latent_std,
             "prefer_ema": not base_weights,
             "compile_model": compile_model,
-            "cache_mode": cache_mode,
+            "cache_mode": effective_cache_mode,
             "warmup_runs": warmup_runs,
             "measured_runs": runs,
             "seed": seed,
+        },
+        "optimization": {
+            "backend": effective_cache_mode,
+            "cache_dit_version": tts.last_cache_stats.version,
+            "cached_steps": tts.last_cache_stats.cached_steps,
+            "executed_steps": tts.last_cache_stats.executed_steps,
+            "cache_ratio": tts.last_cache_stats.cache_ratio,
+            "baseline_block_calls": tts.last_cache_stats.baseline_block_calls,
+            "estimated_block_calls": tts.last_cache_stats.estimated_block_calls,
+            "block_work_reduction": tts.last_cache_stats.block_work_reduction,
         },
         "environment": environment(),
         "source_sha256": source_hashes,

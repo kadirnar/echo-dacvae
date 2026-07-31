@@ -245,14 +245,17 @@ class FlowMatchingEchoDiT(nn.Module):
         cfg_scale_speaker: float | None = None,
         step_idx: int | None = None,
         speaker_mask: torch.Tensor | None = None,
+        fuse_cfg_branches: bool = False,
     ) -> torch.Tensor:
         """
         Forward pass with classifier-free guidance (inference).
 
         Supports three CFG modes from Echo paper:
-        - joint: Drop both text and speaker together (2x NFE)
-        - independent: Separate guidance for text and speaker (3x NFE)
-        - alternating: Alternate between text and speaker guidance each step (2x NFE)
+        - joint: Two conditional/unconditional branches
+        - independent: Three text/speaker guidance branches
+        - alternating: Two branches whose guidance target alternates by step
+
+        Branches run sequentially by default and can be fused for Cache-DiT.
 
         Args:
             latents: Noisy latents [B, D, T]
@@ -266,6 +269,7 @@ class FlowMatchingEchoDiT(nn.Module):
             cfg_scale_speaker: Speaker guidance scale (for independent/alternating)
             step_idx: Current step index (for alternating mode)
             speaker_mask: Valid speaker frames or patches (optional)
+            fuse_cfg_branches: Batch CFG branches into one backbone call for Cache-DiT
 
         Returns:
             Guided velocity prediction [B, D, T]
@@ -300,63 +304,82 @@ class FlowMatchingEchoDiT(nn.Module):
                 )
             return null_speaker[..., :reference_frames]
 
-        # Conditional prediction (always needed)
-        v_cond = self.forward(
-            latents,
-            conditioning_ids,
-            timesteps,
-            attention_mask,
-            speaker_latent,
-            use_cfg_dropout=False,
-            speaker_mask=speaker_mask,
-        )
+        def batched_predictions(
+            text_branches: list[torch.Tensor],
+            speaker_branches: list[torch.Tensor | None],
+        ) -> tuple[torch.Tensor, ...]:
+            """Evaluate CFG branches sequentially or as one fixed batch.
+
+            Cache-DiT needs the fused path to observe one transformer evaluation
+            per solver step. Other profiles keep the lower-memory sequential path.
+            """
+            branch_count = len(text_branches)
+            if branch_count != len(speaker_branches):
+                raise ValueError("Text and speaker CFG branches must have the same length.")
+
+            if not fuse_cfg_branches:
+                return tuple(
+                    self.forward(
+                        latents,
+                        text_branch,
+                        timesteps,
+                        attention_mask,
+                        speaker_branch,
+                        use_cfg_dropout=False,
+                        speaker_mask=speaker_mask,
+                    )
+                    for text_branch, speaker_branch in zip(text_branches, speaker_branches)
+                )
+
+            batched_speakers = None
+            if any(branch is not None for branch in speaker_branches):
+                if not all(branch is not None for branch in speaker_branches):
+                    raise ValueError(
+                        "Speaker CFG branches must either all be tensors or all be None."
+                    )
+                batched_speakers = torch.cat(speaker_branches, dim=0)  # type: ignore[arg-type]
+
+            prediction = self.forward(
+                torch.cat([latents] * branch_count, dim=0),
+                torch.cat(text_branches, dim=0),
+                torch.cat([timesteps] * branch_count, dim=0),
+                (
+                    torch.cat([attention_mask] * branch_count, dim=0)
+                    if attention_mask is not None
+                    else None
+                ),
+                batched_speakers,
+                use_cfg_dropout=False,
+                speaker_mask=(
+                    torch.cat([speaker_mask] * branch_count, dim=0)
+                    if speaker_mask is not None
+                    else None
+                ),
+            )
+            return prediction.chunk(branch_count, dim=0)
 
         if cfg_mode == "joint":
             # Joint unconditional: drop both text and speaker
             null_ids = torch.zeros_like(conditioning_ids)
-            # Create null speaker if using speaker conditioning
             null_speaker = null_speaker_like(speaker_latent)
-
-            v_uncond = self.forward(
-                latents,
-                null_ids,
-                timesteps,
-                attention_mask,
-                null_speaker,
-                use_cfg_dropout=False,
-                speaker_mask=speaker_mask,
+            v_cond, v_uncond = batched_predictions(
+                [conditioning_ids, null_ids],
+                [speaker_latent, null_speaker],
             )
 
             # CFG: v = v_uncond + scale * (v_cond - v_uncond)
             v_guided = v_uncond + cfg_scale * (v_cond - v_uncond)
 
         elif cfg_mode == "independent":
-            # Independent guidance: separate scales for text and speaker (3x NFE)
+            # Independent guidance: separate scales for text and speaker.
             # v = v_cond + w_text*(v_cond - v_uncond_text) + w_speaker*(v_cond - v_uncond_speaker)
 
             # Unconditional text (keep speaker)
             null_ids = torch.zeros_like(conditioning_ids)
-            v_uncond_text = self.forward(
-                latents,
-                null_ids,
-                timesteps,
-                attention_mask,
-                speaker_latent,
-                use_cfg_dropout=False,
-                speaker_mask=speaker_mask,
-            )
-
-            # Unconditional speaker (keep text)
             null_speaker = null_speaker_like(speaker_latent)
-
-            v_uncond_speaker = self.forward(
-                latents,
-                conditioning_ids,
-                timesteps,
-                attention_mask,
-                null_speaker,
-                use_cfg_dropout=False,
-                speaker_mask=speaker_mask,
+            v_cond, v_uncond_text, v_uncond_speaker = batched_predictions(
+                [conditioning_ids, null_ids, conditioning_ids],
+                [speaker_latent, speaker_latent, null_speaker],
             )
 
             # Independent CFG formula
@@ -374,28 +397,17 @@ class FlowMatchingEchoDiT(nn.Module):
             if step_idx % 2 == 0:
                 # Text guidance step
                 null_ids = torch.zeros_like(conditioning_ids)
-                v_uncond = self.forward(
-                    latents,
-                    null_ids,
-                    timesteps,
-                    attention_mask,
-                    speaker_latent,
-                    use_cfg_dropout=False,
-                    speaker_mask=speaker_mask,
+                v_cond, v_uncond = batched_predictions(
+                    [conditioning_ids, null_ids],
+                    [speaker_latent, speaker_latent],
                 )
                 v_guided = v_cond + cfg_scale_text * (v_cond - v_uncond)
             else:
                 # Speaker guidance step
                 null_speaker = null_speaker_like(speaker_latent)
-
-                v_uncond = self.forward(
-                    latents,
-                    conditioning_ids,
-                    timesteps,
-                    attention_mask,
-                    null_speaker,
-                    use_cfg_dropout=False,
-                    speaker_mask=speaker_mask,
+                v_cond, v_uncond = batched_predictions(
+                    [conditioning_ids, conditioning_ids],
+                    [speaker_latent, null_speaker],
                 )
                 v_guided = v_cond + cfg_scale_speaker * (v_cond - v_uncond)
 
