@@ -50,7 +50,7 @@ logit_normal_scale: 1.0    # Scale for logit-normal distribution
 num_strata: 10             # Number of strata for stratified sampling
 
 # ODE Solver
-ode_solver: "euler"        # "euler", "heun", "rk4"
+ode_solver: "euler"        # "euler", "midpoint", "heun", "rk4"
 ode_steps_inference: 30    # Inference steps (30 works well as per Echo paper)
 
 # CFG Configuration (Inference)

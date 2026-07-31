@@ -77,6 +77,29 @@ class ODESolver:
                 raise ValueError("speaker_mask must have shape [batch, frames or patches].")
             speaker_mask = speaker_mask.to(device=device, dtype=torch.bool)
 
+        prepared_conditioning = None
+        prepared_cfg_conditioning = None
+        if fuse_cfg_branches:
+            prepare_cfg = getattr(model, "prepare_fused_cfg_conditioning", None)
+            if cfg_scale != 1.0 and callable(prepare_cfg):
+                prepared_cfg_conditioning = prepare_cfg(
+                    conditioning_ids,
+                    conditioning_mask,
+                    speaker_latent,
+                    cfg_mode=cfg_mode,
+                    speaker_mask=speaker_mask,
+                )
+                prepared_conditioning = prepared_cfg_conditioning.conditional
+            if prepared_conditioning is None:
+                prepare_conditioning = getattr(model, "prepare_inference_conditioning", None)
+                if callable(prepare_conditioning):
+                    prepared_conditioning = prepare_conditioning(
+                        conditioning_ids,
+                        conditioning_mask,
+                        speaker_latent,
+                        speaker_mask,
+                    )
+
         def model_velocity(
             x_in: torch.Tensor,
             t_in: torch.Tensor,
@@ -84,6 +107,18 @@ class ODESolver:
             step_idx: int,
             apply_cfg: bool,
         ) -> torch.Tensor:
+            if prepared_conditioning is not None:
+                if apply_cfg and prepared_cfg_conditioning is not None:
+                    return model.forward_with_prepared_cfg(
+                        x_in,
+                        t_in,
+                        prepared_cfg_conditioning,
+                        cfg_scale=cfg_scale,
+                        cfg_scale_text=cfg_scale_text,
+                        cfg_scale_speaker=cfg_scale_speaker,
+                        step_idx=step_idx,
+                    )
+                return model.forward_prepared(x_in, t_in, prepared_conditioning)
             if apply_cfg:
                 cfg_kwargs = {}
                 if fuse_cfg_branches:
@@ -129,6 +164,8 @@ class ODESolver:
 
         # Pre-compute timesteps on GPU
         timesteps = torch.linspace(0, 1 - dt, num_steps, device=device)
+        half_timesteps = timesteps + dt / 2 if solver in ("midpoint", "rk4") else None
+        next_timesteps = timesteps + dt if solver in ("heun", "rk4") else None
 
         iterator = range(num_steps)
         if show_progress:
@@ -176,12 +213,49 @@ class ODESolver:
                 if step_callback is not None:
                     step_callback(i, x)
 
+        elif solver == "midpoint":
+            assert half_timesteps is not None
+            for i in iterator:
+                t = i * dt
+                t_tensor = timesteps[i].expand(batch_size)
+                t_half_tensor = half_timesteps[i].expand(batch_size)
+
+                apply_cfg = cfg_min_t <= t <= cfg_max_t and cfg_scale != 1.0
+                v1 = model_velocity(
+                    x,
+                    t_tensor,
+                    step_idx=i,
+                    apply_cfg=apply_cfg,
+                )
+                if temporal_rescale_k != 1.0:
+                    v1 = temporal_score_rescaling(
+                        v1, k=temporal_rescale_k, sigma=temporal_rescale_sigma
+                    )
+
+                t_half = t + dt / 2
+                apply_cfg_half = cfg_min_t <= t_half <= cfg_max_t and cfg_scale != 1.0
+                v2 = model_velocity(
+                    x + dt / 2 * v1,
+                    t_half_tensor,
+                    step_idx=i,
+                    apply_cfg=apply_cfg_half,
+                )
+                if temporal_rescale_k != 1.0:
+                    v2 = temporal_score_rescaling(
+                        v2, k=temporal_rescale_k, sigma=temporal_rescale_sigma
+                    )
+
+                x = x + dt * v2
+                if step_callback is not None:
+                    step_callback(i, x)
+
         elif solver == "heun":
+            assert next_timesteps is not None
             # Note: Caching not implemented for Heun solver (predictor-corrector)
             for i in iterator:
                 t = i * dt
-                t_tensor = torch.full((batch_size,), t, device=device)
-                t_next_tensor = torch.full((batch_size,), t + dt, device=device)
+                t_tensor = timesteps[i].expand(batch_size)
+                t_next_tensor = next_timesteps[i].expand(batch_size)
 
                 apply_cfg = cfg_min_t <= t <= cfg_max_t and cfg_scale != 1.0
 
@@ -221,11 +295,12 @@ class ODESolver:
                     step_callback(i, x)
 
         elif solver == "rk4":
+            assert half_timesteps is not None and next_timesteps is not None
             for i in iterator:
                 t = i * dt
-                t_tensor = torch.full((batch_size,), t, device=device)
-                t_half_tensor = torch.full((batch_size,), t + dt / 2, device=device)
-                t_next_tensor = torch.full((batch_size,), t + dt, device=device)
+                t_tensor = timesteps[i].expand(batch_size)
+                t_half_tensor = half_timesteps[i].expand(batch_size)
+                t_next_tensor = next_timesteps[i].expand(batch_size)
 
                 def get_velocity(x_in, t_in, time_value):
                     apply_cfg = cfg_min_t <= time_value <= cfg_max_t and cfg_scale != 1.0

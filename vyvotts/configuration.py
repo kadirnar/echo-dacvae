@@ -12,7 +12,13 @@ try:
 except ModuleNotFoundError:  # pragma: no cover - exercised on Python 3.10
     import tomli as tomllib
 
-SOLVERS = ("euler", "heun", "rk4")
+SOLVERS = ("euler", "midpoint", "heun", "rk4")
+SOLVER_NFE_PER_STEP = {
+    "euler": 1,
+    "midpoint": 2,
+    "heun": 2,
+    "rk4": 4,
+}
 CFG_MODES = ("joint", "independent", "alternating")
 CACHE_MODES = ("none", "cache_dit")
 CACHE_DIT_MIN_STEPS = 8
@@ -165,6 +171,7 @@ __all__ = [
     "CACHE_MODES",
     "CFG_MODES",
     "SOLVERS",
+    "SOLVER_NFE_PER_STEP",
     "DurationConfig",
     "GenerationConfig",
     "InferenceSettings",

@@ -21,7 +21,7 @@ from vyvotts.checkpoint import (
     MAIN_MODEL_HF_ID,
     MAIN_MODEL_REVISION,
 )
-from vyvotts.configuration import SOLVERS, load_inference_settings
+from vyvotts.configuration import SOLVER_NFE_PER_STEP, SOLVERS, load_inference_settings
 from vyvotts.dacvae import DACVAE_BACKENDS
 from vyvotts.inference_realtime import RealtimeTTSInference
 from vyvotts.quality import audio_metrics, evaluate_audio_file
@@ -29,8 +29,8 @@ from vyvotts.quality import audio_metrics, evaluate_audio_file
 
 def _markdown_table(result: dict) -> str:
     lines = [
-        "| ODE solver | Steps | Median TTFT | Median TTFA | p95 TTFA | Median RTF | WER | Meaningful |",
-        "| --- | ---: | ---: | ---: | ---: | ---: | ---: | :---: |",
+        "| ODE solver | Steps | NFE | Median TTFT | Median TTFA | p95 TTFA | Median RTF | WER | Meaningful |",
+        "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: |",
     ]
     for solver in SOLVERS:
         entry = result["solvers"][solver]
@@ -38,7 +38,7 @@ def _markdown_table(result: dict) -> str:
         wer = f"{quality['word_error_rate']:.1%}" if quality else "not run"
         passed = "yes" if quality and quality["passed"] else ("not tested" if not quality else "no")
         lines.append(
-            f"| {solver} | {result['configuration']['num_steps']} "
+            f"| {solver} | {entry['num_steps']} | {entry['nfe']} "
             f"| {entry['summary']['ttft']['median_s'] * 1000:.2f} ms "
             f"| {entry['summary']['ttfa']['median_s']:.3f} s "
             f"| {entry['summary']['ttfa']['p95_s']:.3f} s "
@@ -86,11 +86,14 @@ def compare_solvers(
     text: str = "The quick brown fox jumps over the lazy dog.",
     profile: str = "fast",
     num_steps: int | None = None,
+    nfe_budget: int | None = None,
     duration: float | None = None,
     warmup_runs: int = 1,
     runs: int = 3,
     seed: int = 20260730,
     base_weights: bool = False,
+    compile_model: bool = False,
+    compile_mode: str = "reduce-overhead",
     evaluate_asr: bool = False,
     output: str | Path = "optimizer_durations.json",
     markdown: str | Path = "optimizer_durations.md",
@@ -102,6 +105,19 @@ def compare_solvers(
     """
     if num_steps is not None and num_steps <= 0:
         raise ValueError("num_steps must be positive.")
+    if nfe_budget is not None and nfe_budget <= 0:
+        raise ValueError("nfe_budget must be positive.")
+    if num_steps is not None and nfe_budget is not None:
+        raise ValueError("num_steps and nfe_budget are mutually exclusive.")
+    if nfe_budget is not None:
+        incompatible = [
+            solver
+            for solver, evaluations in SOLVER_NFE_PER_STEP.items()
+            if nfe_budget % evaluations
+        ]
+        if incompatible:
+            names = ", ".join(incompatible)
+            raise ValueError(f"nfe_budget must divide evenly across every solver: {names}.")
     if duration is not None and duration <= 0:
         raise ValueError("duration must be positive.")
     if warmup_runs < 0 or runs <= 0:
@@ -117,13 +133,18 @@ def compare_solvers(
     markdown_path = Path(markdown)
     audio_directory = Path(audio_dir)
 
-    base_config = load_inference_settings().profile(profile).with_overrides(num_steps=num_steps)
+    base_config = (
+        load_inference_settings()
+        .profile(profile)
+        .with_overrides(num_steps=num_steps, cache_mode="none")
+    )
     tts = RealtimeTTSInference(
         flow_model_path=requested_checkpoint,
         dacvae_model=requested_dacvae_model,
         dacvae_backend=dacvae_backend,
         device=device,
-        compile_model=False,
+        compile_model=compile_model,
+        compile_mode=compile_mode,
         cache_mode="none",
         prefer_ema=not base_weights,
     )
@@ -138,7 +159,11 @@ def compare_solvers(
     solver_results = {}
 
     for solver in SOLVERS:
-        config = base_config.with_overrides(solver=solver)
+        evaluations_per_step = SOLVER_NFE_PER_STEP[solver]
+        solver_steps = (
+            nfe_budget // evaluations_per_step if nfe_budget is not None else base_config.num_steps
+        )
+        config = base_config.with_overrides(solver=solver, num_steps=solver_steps)
         warmups = []
         measurements = []
         audio = None
@@ -179,6 +204,8 @@ def compare_solvers(
         median_rtf = summary["ttfa"]["median_s"] / (audio.numel() / tts.sample_rate)
         quality = evaluate_audio_file(audio_path, text, device=device) if evaluate_asr else None
         solver_results[solver] = {
+            "num_steps": solver_steps,
+            "nfe": solver_steps * evaluations_per_step,
             "warmup": warmups,
             "measurements": measurements,
             "summary": summary,
@@ -268,13 +295,16 @@ def compare_solvers(
         "configuration": {
             "text": text,
             "profile": profile,
-            "num_steps": base_config.num_steps,
+            "num_steps": base_config.num_steps if nfe_budget is None else None,
+            "nfe_budget": nfe_budget,
             "requested_duration_s": duration,
             "warmup_runs": warmup_runs,
             "measured_runs": runs,
             "seed": seed,
             "weights": "base" if base_weights else "ema",
-            "same_step_count_for_all_solvers": True,
+            "compile_model": compile_model,
+            "compile_mode": compile_mode if compile_model else None,
+            "same_step_count_for_all_solvers": nfe_budget is None,
             "requested_cfg_scale": base_config.cfg_scale,
             "requested_cfg_mode": base_config.cfg_mode,
             "requested_cfg_scale_text": base_config.cfg_scale_text,
@@ -298,6 +328,7 @@ def compare_solvers(
     output_path.write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
     markdown_path.parent.mkdir(parents=True, exist_ok=True)
     markdown_path.write_text(_markdown_table(result), encoding="utf-8")
+    tts.close()
     print(f"Saved JSON to {output_path}")
     print(f"Saved table to {markdown_path}")
     return result

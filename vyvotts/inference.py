@@ -368,7 +368,7 @@ class FlowMatchingTTSInference:
         Args:
             text: Input text string
             num_steps: Number of ODE solver steps (50-100 for quality)
-            solver: ODE solver type ("euler", "heun", "rk4") - heun recommended
+            solver: ODE solver type ("euler", "midpoint", "heun", "rk4")
             cfg_scale: Joint guidance scale (for joint mode)
             cfg_mode: CFG mode - "independent" (best), "joint", or "alternating"
             cfg_scale_text: Text guidance scale (2-4 range)

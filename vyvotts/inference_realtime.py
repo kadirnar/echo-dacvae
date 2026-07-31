@@ -277,6 +277,17 @@ class RealtimeTTSInference(FlowMatchingTTSInference):
         elif effective_cache_mode != "none":
             raise ValueError("cache_mode must be 'none', 'cache_dit', 'fast', or 'ultra'.")
 
+        if (
+            self.compile_model
+            and self.device.type == "cuda"
+            and effective_cache_mode != "cache_dit"
+        ):
+            # One synthesis request invokes the compiled backbone many times.
+            # Tell CUDA Graph Trees that those calls belong to the same logical
+            # inference iteration so live solver-stage tensors are not reused.
+            # Cache-DiT owns its graph lifecycle when its hooks are active.
+            torch.compiler.cudagraph_mark_step_begin()
+
         ode_started_at = time.perf_counter()
         first_step_finished_at = None
         first_step_recorded = False
@@ -318,7 +329,7 @@ class RealtimeTTSInference(FlowMatchingTTSInference):
                 target_latent_std=selected.target_latent_std,
                 conditioning_mask=None,
                 speaker_latent=resolved_speaker,
-                fuse_cfg_branches=effective_cache_mode == "cache_dit",
+                fuse_cfg_branches=self.compile_model or effective_cache_mode == "cache_dit",
                 show_progress=False,
                 device=self.device,
                 scm_ctx=scm_ctx,

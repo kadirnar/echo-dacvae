@@ -50,7 +50,12 @@ class RecordingModel(torch.nn.Module):
 
 class ODESpeakerConditioningTest(unittest.TestCase):
     def test_reference_reaches_every_solver_without_cfg(self):
-        for solver, expected_calls in (("euler", 1), ("heun", 2), ("rk4", 4)):
+        for solver, expected_calls in (
+            ("euler", 1),
+            ("midpoint", 2),
+            ("heun", 2),
+            ("rk4", 4),
+        ):
             with self.subTest(solver=solver):
                 model = RecordingModel()
                 reference = torch.ones(1, 2, 4)
@@ -148,6 +153,22 @@ class ODESpeakerConditioningTest(unittest.TestCase):
         )
 
         self.assertEqual(model.cfg_calls, 2)
+
+    def test_midpoint_applies_cfg_at_the_half_step(self):
+        model = RecordingModel()
+        ODESolver.sample(
+            model=model,
+            conditioning_ids=torch.ones(1, 2, dtype=torch.long),
+            num_steps=1,
+            latent_shape=(1, 2, 2),
+            solver="midpoint",
+            cfg_scale=2.0,
+            cfg_min_t=0.4,
+            cfg_max_t=0.6,
+            device=torch.device("cpu"),
+        )
+
+        self.assertEqual(model.cfg_calls, 1)
 
     def test_euler_does_not_extract_tensor_scalars_on_the_host(self):
         with patch.object(

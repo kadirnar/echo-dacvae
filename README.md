@@ -58,8 +58,11 @@ Available profiles:
 `turbo` keeps the same 16 Euler steps as `fast`. Cache-DiT DBCache and DMD reduce
 scheduled middle-block computations; actual latency depends on the GPU and input.
 
-For the lowest steady-state NVIDIA GPU latency, combine the turbo profile,
-full-backbone compilation, CUDA Graphs, and the fast decoder:
+For the lowest measured steady-state NVIDIA GPU latency, combine the turbo
+profile's numerical settings with full-backbone compilation, fused CFG, CUDA
+Graphs, and the fast decoder. Set `cache_mode="none"` explicitly: on the RTX
+4090 benchmark below, Cache-DiT helped eager execution but added overhead after
+full compilation.
 
 ```python
 from vyvotts import RealtimeTTSInference
@@ -67,7 +70,7 @@ from vyvotts import RealtimeTTSInference
 tts = RealtimeTTSInference(
     device="cuda",
     dacvae_backend="fast",
-    cache_mode="cache_dit",
+    cache_mode="none",
     compile_model=True,
     compile_mode="reduce-overhead",
 )
@@ -86,20 +89,42 @@ substantially longer; warm up with production shapes before measuring latency.
 
 ### RTX 4090 latency benchmark
 
-The following results use `Vyvo/echo-ft`, PyTorch 2.8, CUDA 12.8, Cache-DiT 1.5,
-the fast DACVAE backend, 16 Euler steps, and a fixed 10-second English output.
-Values are calculated from 10 measured runs after three warmups.
+The following results use `Vyvo/echo-ft`, PyTorch 2.8, CUDA 12.8, the fast
+DACVAE backend, 16 Euler steps, and a fixed 10-second English output. Values are
+calculated from 10 measured runs after three warmups.
 
 | Runtime | TTFT median / P95 | TTFA median / P95 | TTFA speedup |
 | --- | ---: | ---: | ---: |
 | Initial Cache-DiT eager | 96.72 / 115.79 ms | 1258.59 / 1297.74 ms | 1.00x |
 | CPU-sync optimized eager | 62.97 / 65.36 ms | 961.60 / 993.64 ms | 1.31x |
-| Compiled turbo + CUDA Graphs | **29.86 / 30.41 ms** | **468.43 / 478.71 ms** | **2.69x** |
+| Compiled Cache-DiT + CUDA Graphs | 29.86 / 30.41 ms | 468.43 / 478.71 ms | 2.69x |
+| Compiled fused CFG, no cache | 28.12 / 28.48 ms | 373.67 / 383.32 ms | 3.37x |
+| + invariant conditioning KV reuse | **28.02 / 28.13 ms** | **253.35 / 253.50 ms** | **4.97x** |
 
-The compiled runtime produces 10 seconds of audio in 0.468 seconds, or about
-21.35x faster than real time. TTFT is the first completed ODE integration step;
+The fastest runtime produces 10 seconds of audio in 0.253 seconds, or about
+39.47x faster than real time. TTFT is the first completed ODE integration step;
 because generation is non-streaming, TTFA is when the complete waveform is on CPU.
-A new fixed shape took about 125 seconds to compile in this clean-cache benchmark.
+The final row computes invariant text/speaker KV caches once per request instead
+of repeating their encoders at every ODE evaluation.
+A new fixed shape can take minutes to compile, so warm it up before serving traffic.
+
+### ODE sampler comparison
+
+Sampler cost is compared at the same 16 neural function evaluations (NFE), not
+at the same step count. All rows use the compiled, fused-CFG, no-cache runtime,
+three warmups, 10 measurements, the same 10-second text, and fixed seed sequence.
+WER is measured on the final output with `WAV2VEC2_ASR_BASE_960H`.
+
+| Sampler | Steps / NFE | TTFT median / P95 | TTFA median / P95 | RTF | WER |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Euler | 16 / 16 | **28.02 / 28.13 ms** | **253.35 / 253.50 ms** | **0.0253** | 25.0% |
+| Midpoint | 8 / 16 | 38.65 / 38.90 ms | 254.94 / 255.41 ms | 0.0255 | 25.0% |
+| Heun | 8 / 16 | 37.78 / 38.67 ms | 253.43 / 254.91 ms | 0.0253 | 25.0% |
+| RK4 | 4 / 16 | 57.00 / 58.10 ms | 255.21 / 256.37 ms | 0.0255 | 25.0% |
+
+Euler is the measured latency/quality winner: the alternatives do not improve
+WER and all have slower TTFT and TTFA. Euler is also compatible with the eager
+Cache-DiT path. WER is an intelligibility check, not a perceptual MOS.
 
 ## Voice cloning
 

@@ -223,6 +223,7 @@ class RealtimeTimingTest(unittest.TestCase):
 
         def fake_sample(**kwargs):
             captured["solver"] = kwargs["solver"]
+            captured["fuse_cfg_branches"] = kwargs["fuse_cfg_branches"]
             return torch.zeros(kwargs["latent_shape"])
 
         class UnexpectedCacheSession:
@@ -243,6 +244,25 @@ class RealtimeTimingTest(unittest.TestCase):
             )
 
         self.assertEqual(captured["solver"], "heun")
+        self.assertFalse(captured["fuse_cfg_branches"])
+
+    def test_compiled_runtime_fuses_cfg_without_cache(self):
+        tts = self.create_runtime()
+        tts.compile_model = True
+        captured = {}
+
+        def fake_sample(**kwargs):
+            captured["fuse_cfg_branches"] = kwargs["fuse_cfg_branches"]
+            return torch.zeros(kwargs["latent_shape"])
+
+        with patch("vyvotts.inference_realtime.ODESolver.sample", side_effect=fake_sample):
+            tts.synthesize_fast(
+                "test",
+                config=tts.generation_profile("turbo").with_overrides(cache_mode="none"),
+                duration=1.5,
+            )
+
+        self.assertTrue(captured["fuse_cfg_branches"])
 
 
 if __name__ == "__main__":

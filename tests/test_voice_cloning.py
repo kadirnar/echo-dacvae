@@ -3,11 +3,13 @@
 import unittest
 from pathlib import Path
 from types import MethodType
+from unittest.mock import patch
 
 import torch
 
 from vyvotts.inference import FlowMatchingTTSInference, VoiceCloningUnsupportedError
 from vyvotts.models.flow_matching import FlowMatchingEchoDiT
+from vyvotts.solvers.ode_solver import ODESolver
 
 
 class FakeCodec:
@@ -187,6 +189,93 @@ class VoiceCloningTest(unittest.TestCase):
 
         self.assertEqual(forward_calls, [1, 1, 1])
         torch.testing.assert_close(sequential_output, output)
+
+    def test_prepared_cfg_reuses_encoder_caches_and_preserves_the_formula(self):
+        class FakeDiT(torch.nn.Module):
+            speaker_patch_size = 4
+
+            def __init__(self):
+                super().__init__()
+                self.text_cache_calls = 0
+                self.speaker_cache_calls = 0
+                self.forward_calls = 0
+
+            def get_kv_cache_text(self, conditioning_ids, text_mask):
+                del text_mask
+                self.text_cache_calls += 1
+                values = conditioning_ids.float().sum(dim=1, keepdim=True)
+                return [(values, values)]
+
+            def get_kv_cache_speaker(self, speaker_latent, speaker_mask=None):
+                del speaker_mask
+                self.speaker_cache_calls += 1
+                values = speaker_latent.float().mean(dim=(1, 2), keepdim=True)
+                return [(values, values)]
+
+            def forward(self, **kwargs):
+                self.forward_calls += 1
+                text = kwargs["kv_cache_text"][0][0].reshape(-1, 1, 1)
+                speaker = kwargs["kv_cache_speaker"][0][0].reshape(-1, 1, 1)
+                return (text + speaker).expand_as(kwargs["x"])
+
+        model = FlowMatchingEchoDiT.__new__(FlowMatchingEchoDiT)
+        torch.nn.Module.__init__(model)
+        model.latent_size = 2
+        model.speaker_patch_size = 4
+        model.use_speaker_conditioning = True
+        model.register_buffer("null_speaker_embed", torch.zeros(1, 2, 4))
+        model.dit = FakeDiT()
+        prepared = model.prepare_fused_cfg_conditioning(
+            torch.ones(2, 2, dtype=torch.long),
+            speaker_latent=torch.ones(2, 2, 4),
+            cfg_mode="independent",
+        )
+
+        output = model.forward_with_prepared_cfg(
+            torch.zeros(2, 2, 2),
+            torch.zeros(2),
+            prepared,
+            cfg_scale=2.0,
+            cfg_scale_text=2.5,
+            cfg_scale_speaker=2.0,
+            step_idx=0,
+        )
+        second_output = model.forward_with_prepared_cfg(
+            torch.zeros(2, 2, 2),
+            torch.ones(2),
+            prepared,
+            cfg_scale=2.0,
+            cfg_scale_text=2.5,
+            cfg_scale_speaker=2.0,
+            step_idx=1,
+        )
+
+        torch.testing.assert_close(output, torch.full_like(output, 10.0))
+        torch.testing.assert_close(second_output, output)
+        self.assertEqual(model.dit.text_cache_calls, 1)
+        self.assertEqual(model.dit.speaker_cache_calls, 1)
+        self.assertEqual(model.dit.forward_calls, 2)
+
+        with patch.object(torch, "randn", return_value=torch.zeros(2, 2, 2)):
+            sampled = ODESolver.sample(
+                model=model,
+                conditioning_ids=torch.ones(2, 2, dtype=torch.long),
+                num_steps=2,
+                latent_shape=(2, 2, 2),
+                solver="euler",
+                cfg_scale=2.0,
+                cfg_mode="independent",
+                cfg_scale_text=2.5,
+                cfg_scale_speaker=2.0,
+                speaker_latent=torch.ones(2, 2, 4),
+                fuse_cfg_branches=True,
+                device=torch.device("cpu"),
+            )
+
+        torch.testing.assert_close(sampled, torch.full_like(sampled, 10.0))
+        self.assertEqual(model.dit.text_cache_calls, 2)
+        self.assertEqual(model.dit.speaker_cache_calls, 2)
+        self.assertEqual(model.dit.forward_calls, 4)
 
     def test_frame_level_speaker_mask_is_reduced_to_patches(self):
         class FakeDiT(torch.nn.Module):

@@ -1,9 +1,44 @@
+from dataclasses import dataclass
+
 import torch
 import torch.nn as nn
 
 from vyvotts.voice import SPEAKER_CONDITIONING_VERSION, SPEAKER_PATCH_LAYOUT_VERSION
 
 from .dit import EchoDiT
+
+
+@dataclass(frozen=True)
+class PreparedConditioning:
+    """Device-resident conditioning state reused across ODE evaluations."""
+
+    text_mask: torch.Tensor | None
+    speaker_mask: torch.Tensor | None
+    kv_cache_text: list[tuple[torch.Tensor, torch.Tensor]]
+    kv_cache_speaker: list[tuple[torch.Tensor, torch.Tensor]]
+
+    def slice_batch(self, start: int, stop: int) -> "PreparedConditioning":
+        """Return a batch slice as views without recomputing its encoders."""
+        return PreparedConditioning(
+            text_mask=(self.text_mask[start:stop] if self.text_mask is not None else None),
+            speaker_mask=(self.speaker_mask[start:stop] if self.speaker_mask is not None else None),
+            kv_cache_text=[
+                (key[start:stop], value[start:stop]) for key, value in self.kv_cache_text
+            ],
+            kv_cache_speaker=[
+                (key[start:stop], value[start:stop]) for key, value in self.kv_cache_speaker
+            ],
+        )
+
+
+@dataclass(frozen=True)
+class PreparedCFGConditioning:
+    """Precomputed fused batches for one classifier-free-guidance mode."""
+
+    mode: str
+    branch_count: int
+    variants: tuple[PreparedConditioning, ...]
+    conditional: PreparedConditioning
 
 
 class FlowMatchingEchoDiT(nn.Module):
@@ -94,6 +129,224 @@ class FlowMatchingEchoDiT(nn.Module):
                 torch.tensor(speaker_patch_size, dtype=torch.int32),
             )
 
+    def prepare_inference_conditioning(
+        self,
+        conditioning_ids: torch.Tensor,
+        attention_mask: torch.Tensor | None = None,
+        speaker_latent: torch.Tensor | None = None,
+        speaker_mask: torch.Tensor | None = None,
+    ) -> PreparedConditioning:
+        """Encode invariant text/speaker context once for an ODE trajectory."""
+        batch_size = conditioning_ids.shape[0]
+        device = conditioning_ids.device
+        text_mask = attention_mask.bool() if attention_mask is not None else None
+        kv_cache_text = self.dit.get_kv_cache_text(conditioning_ids, text_mask)
+
+        if self.use_speaker_conditioning and speaker_latent is not None:
+            if speaker_latent.shape[2] % self.dit.speaker_patch_size:
+                raise ValueError(
+                    f"Speaker latent has {speaker_latent.shape[2]} frames; expected a multiple "
+                    f"of patch size {self.dit.speaker_patch_size}."
+                )
+            num_speaker_patches = speaker_latent.shape[2] // self.dit.speaker_patch_size
+            if speaker_mask is None:
+                speaker_attention_mask = None
+            else:
+                if speaker_mask.ndim != 2 or speaker_mask.shape[0] != batch_size:
+                    raise ValueError(
+                        "speaker_mask must have shape [batch, frames] or [batch, patches]"
+                    )
+                speaker_attention_mask = speaker_mask.to(device=device, dtype=torch.bool)
+                if speaker_attention_mask.shape[1] == speaker_latent.shape[2]:
+                    speaker_latent = speaker_latent.masked_fill(
+                        ~speaker_attention_mask[:, None, :],
+                        0.0,
+                    )
+                    speaker_attention_mask = speaker_attention_mask.reshape(
+                        batch_size,
+                        num_speaker_patches,
+                        self.dit.speaker_patch_size,
+                    ).any(dim=-1)
+                elif speaker_attention_mask.shape[1] != num_speaker_patches:
+                    raise ValueError(
+                        "speaker_mask length must match the speaker frame or patch count"
+                    )
+            kv_cache_speaker = self.dit.get_kv_cache_speaker(
+                speaker_latent,
+                speaker_attention_mask,
+            )
+        else:
+            null_speaker = (
+                self.null_speaker_embed.expand(batch_size, -1, -1)
+                if self.use_speaker_conditioning
+                else torch.zeros(
+                    batch_size,
+                    self.latent_size,
+                    self.speaker_patch_size,
+                    device=device,
+                )
+            )
+            speaker_attention_mask = None
+            kv_cache_speaker = self.dit.get_kv_cache_speaker(
+                null_speaker,
+                speaker_attention_mask,
+            )
+
+        return PreparedConditioning(
+            text_mask=text_mask,
+            speaker_mask=speaker_attention_mask,
+            kv_cache_text=kv_cache_text,
+            kv_cache_speaker=kv_cache_speaker,
+        )
+
+    def forward_prepared(
+        self,
+        latents: torch.Tensor,
+        timesteps: torch.Tensor,
+        conditioning: PreparedConditioning,
+    ) -> torch.Tensor:
+        """Evaluate the velocity field with precomputed conditioning caches."""
+        return self.dit(
+            x=latents,
+            t=timesteps,
+            text_mask=conditioning.text_mask,
+            speaker_mask=conditioning.speaker_mask,
+            kv_cache_text=conditioning.kv_cache_text,
+            kv_cache_speaker=conditioning.kv_cache_speaker,
+            start_pos=None,
+            kv_cache_latent=None,
+        )
+
+    def prepare_fused_cfg_conditioning(
+        self,
+        conditioning_ids: torch.Tensor,
+        attention_mask: torch.Tensor | None = None,
+        speaker_latent: torch.Tensor | None = None,
+        *,
+        cfg_mode: str,
+        speaker_mask: torch.Tensor | None = None,
+    ) -> PreparedCFGConditioning:
+        """Precompute every fixed CFG branch needed during one request."""
+        batch_size = conditioning_ids.shape[0]
+
+        def null_speaker_like(reference: torch.Tensor | None) -> torch.Tensor | None:
+            if not self.use_speaker_conditioning or reference is None:
+                return None
+            null_speaker = self.null_speaker_embed.expand(batch_size, -1, -1)
+            reference_frames = reference.shape[-1]
+            if null_speaker.shape[-1] < reference_frames:
+                null_speaker = torch.nn.functional.pad(
+                    null_speaker,
+                    (0, reference_frames - null_speaker.shape[-1]),
+                )
+            return null_speaker[..., :reference_frames]
+
+        def prepare_variant(
+            text_branches: list[torch.Tensor],
+            speaker_branches: list[torch.Tensor | None],
+        ) -> PreparedConditioning:
+            if len(text_branches) != len(speaker_branches):
+                raise ValueError("Text and speaker CFG branches must have the same length.")
+            batched_speakers = None
+            if any(branch is not None for branch in speaker_branches):
+                if not all(branch is not None for branch in speaker_branches):
+                    raise ValueError(
+                        "Speaker CFG branches must either all be tensors or all be None."
+                    )
+                batched_speakers = torch.cat(speaker_branches, dim=0)  # type: ignore[arg-type]
+            branch_count = len(text_branches)
+            return self.prepare_inference_conditioning(
+                torch.cat(text_branches, dim=0),
+                (
+                    torch.cat([attention_mask] * branch_count, dim=0)
+                    if attention_mask is not None
+                    else None
+                ),
+                batched_speakers,
+                (
+                    torch.cat([speaker_mask] * branch_count, dim=0)
+                    if speaker_mask is not None
+                    else None
+                ),
+            )
+
+        null_ids = torch.zeros_like(conditioning_ids)
+        null_speaker = null_speaker_like(speaker_latent)
+        if cfg_mode == "joint":
+            branch_count = 2
+            variants = (
+                prepare_variant(
+                    [conditioning_ids, null_ids],
+                    [speaker_latent, null_speaker],
+                ),
+            )
+        elif cfg_mode == "independent":
+            branch_count = 3
+            variants = (
+                prepare_variant(
+                    [conditioning_ids, null_ids, conditioning_ids],
+                    [speaker_latent, speaker_latent, null_speaker],
+                ),
+            )
+        elif cfg_mode == "alternating":
+            branch_count = 2
+            variants = (
+                prepare_variant(
+                    [conditioning_ids, null_ids],
+                    [speaker_latent, speaker_latent],
+                ),
+                prepare_variant(
+                    [conditioning_ids, conditioning_ids],
+                    [speaker_latent, null_speaker],
+                ),
+            )
+        else:
+            raise ValueError(f"Unknown CFG mode: {cfg_mode}")
+
+        return PreparedCFGConditioning(
+            mode=cfg_mode,
+            branch_count=branch_count,
+            variants=variants,
+            conditional=variants[0].slice_batch(0, batch_size),
+        )
+
+    def forward_with_prepared_cfg(
+        self,
+        latents: torch.Tensor,
+        timesteps: torch.Tensor,
+        conditioning: PreparedCFGConditioning,
+        *,
+        cfg_scale: float,
+        cfg_scale_text: float | None,
+        cfg_scale_speaker: float | None,
+        step_idx: int,
+    ) -> torch.Tensor:
+        """Apply CFG while reusing precomputed encoder and KV-cache outputs."""
+        text_scale = cfg_scale if cfg_scale_text is None else cfg_scale_text
+        speaker_scale = cfg_scale if cfg_scale_speaker is None else cfg_scale_speaker
+        variant_index = step_idx % 2 if conditioning.mode == "alternating" else 0
+        prediction = self.forward_prepared(
+            torch.cat([latents] * conditioning.branch_count, dim=0),
+            torch.cat([timesteps] * conditioning.branch_count, dim=0),
+            conditioning.variants[variant_index],
+        )
+        branches = prediction.chunk(conditioning.branch_count, dim=0)
+
+        if conditioning.mode == "joint":
+            conditional, unconditional = branches
+            return unconditional + cfg_scale * (conditional - unconditional)
+        if conditioning.mode == "independent":
+            conditional, unconditional_text, unconditional_speaker = branches
+            return (
+                conditional
+                + text_scale * (conditional - unconditional_text)
+                + speaker_scale * (conditional - unconditional_speaker)
+            )
+
+        conditional, unconditional = branches
+        scale = text_scale if step_idx % 2 == 0 else speaker_scale
+        return unconditional + scale * (conditional - unconditional)
+
     def forward(
         self,
         latents: torch.Tensor,  # [B, D=1024, T]
@@ -154,72 +407,13 @@ class FlowMatchingEchoDiT(nn.Module):
                         )
                     speaker_latent[speaker_cfg_mask] = null_speaker[:, :, : speaker_latent.shape[2]]
 
-        # Precompute KV caches for text
-        kv_cache_text = self.dit.get_kv_cache_text(conditioning_ids, text_mask)
-
-        # Speaker conditioning
-        if self.use_speaker_conditioning and speaker_latent is not None:
-            if speaker_latent.shape[2] % self.dit.speaker_patch_size:
-                raise ValueError(
-                    f"Speaker latent has {speaker_latent.shape[2]} frames; expected a multiple "
-                    f"of patch size {self.dit.speaker_patch_size}."
-                )
-            num_speaker_patches = speaker_latent.shape[2] // self.dit.speaker_patch_size
-            if speaker_mask is None:
-                speaker_attention_mask = None
-            else:
-                if speaker_mask.ndim != 2 or speaker_mask.shape[0] != B:
-                    raise ValueError(
-                        "speaker_mask must have shape [batch, frames] or [batch, patches]"
-                    )
-                speaker_attention_mask = speaker_mask.to(device=device, dtype=torch.bool)
-                if speaker_attention_mask.shape[1] == speaker_latent.shape[2]:
-                    # A partly valid patch is still attended. Remove invalid
-                    # frame values before packing so they cannot affect it.
-                    speaker_latent = speaker_latent.masked_fill(
-                        ~speaker_attention_mask[:, None, :],
-                        0.0,
-                    )
-                    speaker_attention_mask = speaker_attention_mask.reshape(
-                        B,
-                        num_speaker_patches,
-                        self.dit.speaker_patch_size,
-                    ).any(dim=-1)
-                elif speaker_attention_mask.shape[1] != num_speaker_patches:
-                    raise ValueError(
-                        "speaker_mask length must match the speaker frame or patch count"
-                    )
-            kv_cache_speaker = self.dit.get_kv_cache_speaker(
-                speaker_latent,
-                speaker_attention_mask,
-            )
-        else:
-            # Null speaker (no speaker conditioning)
-            # Create null speaker with time dim = patch_size (minimum for patching)
-            null_speaker = (
-                self.null_speaker_embed.expand(B, -1, -1)
-                if self.use_speaker_conditioning
-                else torch.zeros(B, self.latent_size, self.speaker_patch_size, device=device)
-            )
-            speaker_attention_mask = None
-            kv_cache_speaker = self.dit.get_kv_cache_speaker(
-                null_speaker,
-                speaker_attention_mask,
-            )
-
-        # DiT forward
-        velocity = self.dit(
-            x=latents,
-            t=timesteps,
-            text_mask=text_mask,
-            speaker_mask=speaker_attention_mask,
-            kv_cache_text=kv_cache_text,
-            kv_cache_speaker=kv_cache_speaker,
-            start_pos=None,
-            kv_cache_latent=None,
+        conditioning = self.prepare_inference_conditioning(
+            conditioning_ids,
+            text_mask,
+            speaker_latent,
+            speaker_mask,
         )
-
-        return velocity
+        return self.forward_prepared(latents, timesteps, conditioning)
 
     def forward_with_cfg(
         self,
@@ -244,7 +438,7 @@ class FlowMatchingEchoDiT(nn.Module):
         - independent: Three text/speaker guidance branches
         - alternating: Two branches whose guidance target alternates by step
 
-        Branches run sequentially by default and can be fused for Cache-DiT.
+        Branches run sequentially by default and can be fused for compiled inference.
 
         Args:
             latents: Noisy latents [B, D, T]
@@ -258,7 +452,7 @@ class FlowMatchingEchoDiT(nn.Module):
             cfg_scale_speaker: Speaker guidance scale (for independent/alternating)
             step_idx: Current step index (for alternating mode)
             speaker_mask: Valid speaker frames or patches (optional)
-            fuse_cfg_branches: Batch CFG branches into one backbone call for Cache-DiT
+            fuse_cfg_branches: Batch CFG branches into one backbone call
 
         Returns:
             Guided velocity prediction [B, D, T]
@@ -299,8 +493,8 @@ class FlowMatchingEchoDiT(nn.Module):
         ) -> tuple[torch.Tensor, ...]:
             """Evaluate CFG branches sequentially or as one fixed batch.
 
-            Cache-DiT needs the fused path to observe one transformer evaluation
-            per solver step. Other profiles keep the lower-memory sequential path.
+            Compiled and Cache-DiT inference use one fixed transformer batch per
+            solver evaluation. Other profiles keep the lower-memory sequential path.
             """
             branch_count = len(text_branches)
             if branch_count != len(speaker_branches):
