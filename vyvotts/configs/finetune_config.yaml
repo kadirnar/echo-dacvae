@@ -5,7 +5,7 @@
 # Pretrained Model
 # ============================================================================
 
-pretrained_checkpoint: "/scratch/huggingface/emilia-yodas-dacvae_tokenized/checkpoints/echodit_1b/final/flow_model/pytorch_model.bin"
+pretrained_checkpoint: null  # Set to a local text-only or versioned speaker checkpoint
 resume_from_checkpoint: null  # Set to checkpoint path to resume training
 
 # ============================================================================
@@ -14,7 +14,7 @@ resume_from_checkpoint: null  # Set to checkpoint path to resume training
 
 # Layer freezing options
 freeze_text_encoder: false     # Freeze text encoder (recommended for small datasets)
-freeze_speaker_encoder: true   # Freeze speaker encoder
+freeze_speaker_encoder: false  # Required when initializing speaker conditioning
 freeze_first_n_layers: 0       # Freeze first N DiT layers (0 = none)
 unfreeze_last_n_layers: 24     # Only train last N layers (24 = all)
 
@@ -45,7 +45,8 @@ speaker_model_size: 512
 speaker_num_layers: 4
 speaker_num_heads: 8
 speaker_intermediate_size: 2048
-use_speaker_conditioning: true  # Enable speaker conditioning (EchoTTS style)
+use_speaker_conditioning: false  # Enable only with a validated speaker_latents dataset
+initialize_speaker_conditioning: false  # Set true when adding it to a text-only checkpoint
 
 timestep_embed_size: 256
 adaln_rank: 128

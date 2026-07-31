@@ -1,3 +1,4 @@
+from collections.abc import Callable
 from typing import TYPE_CHECKING, Optional
 
 import torch
@@ -36,10 +37,13 @@ class ODESolver:
         temporal_rescale_k: float = 1.0,
         temporal_rescale_sigma: float = 3.0,
         conditioning_mask: torch.Tensor | None = None,
+        speaker_latent: torch.Tensor | None = None,
+        speaker_mask: torch.Tensor | None = None,
         show_progress: bool = False,
         device: torch.device | None = None,
         target_latent_std: float | None = None,
         scm_ctx: Optional["SCMContext"] = None,
+        step_callback: Callable[[int, torch.Tensor], None] | None = None,
     ) -> torch.Tensor:
         if device is None:
             device = next(model.parameters()).device
@@ -53,6 +57,68 @@ class ODESolver:
         conditioning_ids = conditioning_ids.to(device)
         if conditioning_mask is not None:
             conditioning_mask = conditioning_mask.to(device)
+        if speaker_latent is not None:
+            if speaker_latent.ndim != 3:
+                raise ValueError("speaker_latent must have shape [batch, latent_channels, frames].")
+            if speaker_latent.shape[0] != batch_size:
+                raise ValueError(
+                    "speaker_latent batch size must match the generated latent batch size."
+                )
+            if speaker_latent.shape[-1] == 0:
+                raise ValueError("speaker_latent must contain at least one frame.")
+            if not torch.isfinite(speaker_latent).all():
+                raise ValueError("speaker_latent contains non-finite values.")
+            speaker_latent = speaker_latent.to(device)
+        if speaker_mask is not None:
+            if speaker_latent is None:
+                raise ValueError("speaker_mask requires speaker_latent.")
+            if speaker_mask.ndim != 2 or speaker_mask.shape[0] != batch_size:
+                raise ValueError("speaker_mask must have shape [batch, frames or patches].")
+            speaker_mask = speaker_mask.to(device=device, dtype=torch.bool)
+
+        def model_velocity(
+            x_in: torch.Tensor,
+            t_in: torch.Tensor,
+            *,
+            step_idx: int,
+            apply_cfg: bool,
+        ) -> torch.Tensor:
+            if apply_cfg:
+                return model.forward_with_cfg(
+                    x_in,
+                    conditioning_ids,
+                    t_in,
+                    cfg_scale=cfg_scale,
+                    attention_mask=conditioning_mask,
+                    speaker_latent=speaker_latent,
+                    cfg_mode=cfg_mode,
+                    cfg_scale_text=cfg_scale_text,
+                    cfg_scale_speaker=cfg_scale_speaker,
+                    step_idx=step_idx,
+                    speaker_mask=speaker_mask,
+                )
+            if speaker_latent is None:
+                # Preserve compatibility with simple callable models that
+                # implement only the original four-argument protocol.
+                return model(x_in, conditioning_ids, t_in, conditioning_mask)
+            if speaker_mask is None:
+                return model(
+                    x_in,
+                    conditioning_ids,
+                    t_in,
+                    conditioning_mask,
+                    speaker_latent,
+                    False,
+                )
+            return model(
+                latents=x_in,
+                conditioning_ids=conditioning_ids,
+                timesteps=t_in,
+                attention_mask=conditioning_mask,
+                speaker_latent=speaker_latent,
+                use_cfg_dropout=False,
+                speaker_mask=speaker_mask,
+            )
 
         dt = 1.0 / num_steps
 
@@ -81,21 +147,12 @@ class ODESolver:
                     scm_ctx.cached_steps += 1
                 else:
                     # Compute step: run model normally
-                    if not apply_cfg:
-                        v = model(x, conditioning_ids, t_tensor, conditioning_mask)
-                    else:
-                        v = model.forward_with_cfg(
-                            x,
-                            conditioning_ids,
-                            t_tensor,
-                            cfg_scale=cfg_scale,
-                            attention_mask=conditioning_mask,
-                            speaker_latent=None,
-                            cfg_mode=cfg_mode,
-                            cfg_scale_text=cfg_scale_text,
-                            cfg_scale_speaker=cfg_scale_speaker,
-                            step_idx=i,
-                        )
+                    v = model_velocity(
+                        x,
+                        t_tensor,
+                        step_idx=i,
+                        apply_cfg=apply_cfg,
+                    )
                     # Update predictor with computed velocity
                     if scm_ctx is not None:
                         scm_ctx.predictor.update(v)
@@ -109,6 +166,8 @@ class ODESolver:
                     scm_ctx.total_steps += 1
 
                 x = x + dt * v
+                if step_callback is not None:
+                    step_callback(i, x)
 
         elif solver == "heun":
             # Note: Caching not implemented for Heun solver (predictor-corrector)
@@ -120,21 +179,12 @@ class ODESolver:
                 apply_cfg = cfg_min_t <= t <= cfg_max_t and cfg_scale != 1.0
 
                 # Predictor
-                if not apply_cfg:
-                    v1 = model(x, conditioning_ids, t_tensor, conditioning_mask)
-                else:
-                    v1 = model.forward_with_cfg(
-                        x,
-                        conditioning_ids,
-                        t_tensor,
-                        cfg_scale=cfg_scale,
-                        attention_mask=conditioning_mask,
-                        speaker_latent=None,
-                        cfg_mode=cfg_mode,
-                        cfg_scale_text=cfg_scale_text,
-                        cfg_scale_speaker=cfg_scale_speaker,
-                        step_idx=i,
-                    )
+                v1 = model_velocity(
+                    x,
+                    t_tensor,
+                    step_idx=i,
+                    apply_cfg=apply_cfg,
+                )
 
                 if temporal_rescale_k != 1.0:
                     v1 = temporal_score_rescaling(
@@ -147,21 +197,12 @@ class ODESolver:
                 t_next = t + dt
                 apply_cfg_next = cfg_min_t <= t_next <= cfg_max_t and cfg_scale != 1.0
 
-                if not apply_cfg_next:
-                    v2 = model(x_pred, conditioning_ids, t_next_tensor, conditioning_mask)
-                else:
-                    v2 = model.forward_with_cfg(
-                        x_pred,
-                        conditioning_ids,
-                        t_next_tensor,
-                        cfg_scale=cfg_scale,
-                        attention_mask=conditioning_mask,
-                        speaker_latent=None,
-                        cfg_mode=cfg_mode,
-                        cfg_scale_text=cfg_scale_text,
-                        cfg_scale_speaker=cfg_scale_speaker,
-                        step_idx=i + 1,
-                    )
+                v2 = model_velocity(
+                    x_pred,
+                    t_next_tensor,
+                    step_idx=i + 1,
+                    apply_cfg=apply_cfg_next,
+                )
 
                 if temporal_rescale_k != 1.0:
                     v2 = temporal_score_rescaling(
@@ -169,6 +210,8 @@ class ODESolver:
                     )
 
                 x = x + dt * (v1 + v2) / 2
+                if step_callback is not None:
+                    step_callback(i, x)
 
         elif solver == "rk4":
             for i in iterator:
@@ -177,36 +220,28 @@ class ODESolver:
                 t_half_tensor = torch.full((batch_size,), t + dt / 2, device=device)
                 t_next_tensor = torch.full((batch_size,), t + dt, device=device)
 
-                apply_cfg = cfg_min_t <= t <= cfg_max_t and cfg_scale != 1.0
-
-                def get_velocity(x_in, t_in):
-                    if not apply_cfg:
-                        v = model(x_in, conditioning_ids, t_in, conditioning_mask)
-                    else:
-                        v = model.forward_with_cfg(
-                            x_in,
-                            conditioning_ids,
-                            t_in,
-                            cfg_scale=cfg_scale,
-                            attention_mask=conditioning_mask,
-                            speaker_latent=None,
-                            cfg_mode=cfg_mode,
-                            cfg_scale_text=cfg_scale_text,
-                            cfg_scale_speaker=cfg_scale_speaker,
-                            step_idx=i,
-                        )
+                def get_velocity(x_in, t_in, time_value):
+                    apply_cfg = cfg_min_t <= time_value <= cfg_max_t and cfg_scale != 1.0
+                    v = model_velocity(
+                        x_in,
+                        t_in,
+                        step_idx=i,
+                        apply_cfg=apply_cfg,
+                    )
                     if temporal_rescale_k != 1.0:
                         v = temporal_score_rescaling(
                             v, k=temporal_rescale_k, sigma=temporal_rescale_sigma
                         )
                     return v
 
-                k1 = get_velocity(x, t_tensor)
-                k2 = get_velocity(x + dt / 2 * k1, t_half_tensor)
-                k3 = get_velocity(x + dt / 2 * k2, t_half_tensor)
-                k4 = get_velocity(x + dt * k3, t_next_tensor)
+                k1 = get_velocity(x, t_tensor, t)
+                k2 = get_velocity(x + dt / 2 * k1, t_half_tensor, t + dt / 2)
+                k3 = get_velocity(x + dt / 2 * k2, t_half_tensor, t + dt / 2)
+                k4 = get_velocity(x + dt * k3, t_next_tensor, t + dt)
 
                 x = x + dt / 6 * (k1 + 2 * k2 + 2 * k3 + k4)
+                if step_callback is not None:
+                    step_callback(i, x)
 
         else:
             raise ValueError(f"Unknown solver: {solver}")

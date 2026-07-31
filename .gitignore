@@ -5,6 +5,12 @@ __pycache__/
 checkpoints
 wandb
 finetune_data
+*.wav
+solver-outputs/
+benchmark_results.json
+optimizer_durations.json
+optimizer_durations.md
+*_audio_validation.json
 
 # C extensions
 *.so

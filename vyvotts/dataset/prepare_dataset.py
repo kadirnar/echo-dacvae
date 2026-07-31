@@ -8,11 +8,24 @@ import numpy as np
 import tiktoken
 import torch
 import torchaudio
-from datasets import Audio, Dataset, load_dataset
 from tqdm import tqdm
 
 from vyvotts.dacvae import DACVAE_BACKENDS, load_dacvae
+from vyvotts.dataset.speaker_references import (
+    build_speaker_index,
+    collect_reference_audio,
+    select_reference_indices,
+)
 from vyvotts.tokenization import encode_tts_text
+
+_DATASETS_IMPORT_ERROR: ImportError | None = None
+try:
+    from datasets import Audio, Dataset, load_dataset
+except ImportError as exc:
+    _DATASETS_IMPORT_ERROR = exc
+    Audio = None
+    Dataset = None
+    load_dataset = None
 
 
 class DatasetPreparer:
@@ -30,10 +43,14 @@ class DatasetPreparer:
         target_sample_rate: int | None = None,
         max_duration: float = 30.0,  # Max audio duration in seconds
         min_duration: float = 0.5,  # Min audio duration in seconds
+        max_reference_duration: float = 30.0,
     ):
         self.device = torch.device(device if torch.cuda.is_available() else "cpu")
         self.max_duration = max_duration
         self.min_duration = min_duration
+        if max_reference_duration <= 0:
+            raise ValueError("max_reference_duration must be positive")
+        self.max_reference_duration = max_reference_duration
 
         self.dacvae = load_dacvae(
             dacvae_model,
@@ -153,12 +170,47 @@ class DatasetPreparer:
         """
         return encode_tts_text(text.strip(), self.tokenizer)
 
+    @torch.no_grad()
+    def encode_speaker_audio(
+        self,
+        references: list[tuple[np.ndarray, int]],
+    ) -> np.ndarray | None:
+        """Concatenate and encode bounded same-speaker reference utterances."""
+        waveforms = []
+        remaining = int(self.max_reference_duration * self.target_sample_rate)
+        for audio_array, sample_rate in references:
+            waveform = torch.as_tensor(np.asarray(audio_array)).float()
+            if waveform.ndim == 1:
+                waveform = waveform.unsqueeze(0)
+            elif waveform.ndim == 2 and waveform.shape[0] > 1:
+                waveform = waveform.mean(dim=0, keepdim=True)
+            if waveform.ndim != 2 or waveform.shape[-1] == 0 or sample_rate <= 0:
+                continue
+            if sample_rate != self.target_sample_rate:
+                waveform = torchaudio.functional.resample(
+                    waveform,
+                    sample_rate,
+                    self.target_sample_rate,
+                )
+            waveform = waveform[..., :remaining]
+            if waveform.shape[-1]:
+                waveforms.append(waveform)
+                remaining -= waveform.shape[-1]
+            if remaining <= 0:
+                break
+
+        if not waveforms:
+            return None
+        waveform = torch.cat(waveforms, dim=-1).unsqueeze(0).to(self.device)
+        return self.dacvae.encode(waveform).squeeze(0).cpu().numpy()
+
     def process_sample(
         self,
         audio_path: str | None = None,
         audio_array: np.ndarray | None = None,
         sample_rate: int | None = None,
         text: str = "",
+        speaker_references: list[tuple[np.ndarray, int]] | None = None,
     ) -> dict[str, Any] | None:
         """
         Process a single sample.
@@ -186,10 +238,16 @@ class DatasetPreparer:
         # Tokenize text
         conditioning_ids = self.tokenize_text(text)
 
-        return {
+        result = {
             "latents": latents,
             "conditioning_ids": conditioning_ids,
         }
+        if speaker_references is not None:
+            speaker_latents = self.encode_speaker_audio(speaker_references)
+            if speaker_latents is None:
+                return None
+            result["speaker_latents"] = speaker_latents
+        return result
 
 
 def prepare_from_hf_dataset(
@@ -202,6 +260,10 @@ def prepare_from_hf_dataset(
     device: str = "cuda",
     dacvae_model: str = "facebook/dacvae-watermarked",
     dacvae_backend: str = "bundled",
+    speaker_id_column: str | None = None,
+    max_reference_seconds: float = 30.0,
+    max_reference_utterances: int = 3,
+    reference_seed: int = 1234,
 ):
     """
     Prepare dataset from HuggingFace.
@@ -222,6 +284,11 @@ def prepare_from_hf_dataset(
         dacvae_model=dacvae_model,
         dacvae_backend=dacvae_backend,
         device=device,
+        max_reference_duration=max_reference_seconds,
+    )
+
+    speaker_index = (
+        build_speaker_index(ds, speaker_id_column) if speaker_id_column is not None else None
     )
 
     # Cast audio column
@@ -241,11 +308,28 @@ def prepare_from_hf_dataset(
 
         audio_data = sample[audio_column]
         text = sample[text_column]
+        speaker_references = None
+        if speaker_index is not None:
+            reference_indices = select_reference_indices(
+                speaker_index,
+                speaker_id=sample.get(speaker_id_column),
+                target_index=i,
+                maximum_utterances=max_reference_utterances,
+                seed=reference_seed,
+            )
+            speaker_references = collect_reference_audio(
+                ds,
+                reference_indices,
+                audio_column=audio_column,
+            )
+            if not speaker_references:
+                continue
 
         result = preparer.process_sample(
             audio_array=audio_data["array"],
             sample_rate=audio_data["sampling_rate"],
             text=text,
+            speaker_references=speaker_references,
         )
 
         if result is not None:
@@ -404,13 +488,17 @@ def prepare_from_csv(
 
 def save_dataset(samples: list[dict[str, Any]], output_dir: str):
     """Save processed samples as HuggingFace dataset."""
+    if not samples:
+        raise ValueError("No valid samples were prepared.")
     os.makedirs(output_dir, exist_ok=True)
 
-    # Convert to dataset format
-    dataset_dict = {
-        "latents": [s["latents"] for s in samples],
-        "conditioning_ids": [s["conditioning_ids"] for s in samples],
-    }
+    optional_speaker = ["speaker_latents" in sample for sample in samples]
+    if any(optional_speaker) and not all(optional_speaker):
+        raise ValueError("speaker_latents must be present in every prepared sample or none.")
+    fields = ["latents", "conditioning_ids"]
+    if all(optional_speaker):
+        fields.append("speaker_latents")
+    dataset_dict = {field: [sample[field] for sample in samples] for field in fields}
 
     ds = Dataset.from_dict(dataset_dict)
     ds.save_to_disk(output_dir)
@@ -419,7 +507,8 @@ def save_dataset(samples: list[dict[str, Any]], output_dir: str):
     print(f"Total samples: {len(ds)}")
 
 
-def main():
+def build_parser() -> argparse.ArgumentParser:
+    """Build the dataset-preparation CLI without loading optional dependencies."""
     parser = argparse.ArgumentParser(description="Prepare TTS dataset for EchoDiT")
     parser.add_argument(
         "--source",
@@ -448,6 +537,16 @@ def main():
     parser.add_argument("--audio_column", type=str, default="audio", help="Audio column name")
     parser.add_argument("--text_column", type=str, default="text", help="Text column name")
     parser.add_argument("--max_samples", type=int, help="Max samples to process")
+    parser.add_argument(
+        "--speaker-id-column",
+        help=(
+            "HF speaker-ID column. A different same-speaker utterance is encoded "
+            "as speaker_latents for every retained row."
+        ),
+    )
+    parser.add_argument("--max-reference-seconds", type=float, default=30.0)
+    parser.add_argument("--max-reference-utterances", type=int, default=3)
+    parser.add_argument("--reference-seed", type=int, default=1234)
 
     # Local folder options
     parser.add_argument("--input_dir", type=str, help="Input directory")
@@ -457,7 +556,18 @@ def main():
     parser.add_argument("--input_file", type=str, help="Input CSV file")
     parser.add_argument("--base_dir", type=str, help="Base dir for relative paths")
 
-    args = parser.parse_args()
+    return parser
+
+
+def main(argv: list[str] | None = None):
+    args = build_parser().parse_args(argv)
+    if _DATASETS_IMPORT_ERROR is not None:
+        raise RuntimeError(
+            "Dataset preparation dependencies are unavailable. Install them with "
+            "`pip install 'vyvotts[train]'`."
+        ) from _DATASETS_IMPORT_ERROR
+    if args.speaker_id_column and args.source != "hf":
+        raise ValueError("--speaker-id-column is currently supported for --source hf.")
 
     if args.source == "hf":
         if not args.dataset:
@@ -472,6 +582,10 @@ def main():
             device=args.device,
             dacvae_model=args.dacvae_model,
             dacvae_backend=args.dacvae_backend,
+            speaker_id_column=args.speaker_id_column,
+            max_reference_seconds=args.max_reference_seconds,
+            max_reference_utterances=args.max_reference_utterances,
+            reference_seed=args.reference_seed,
         )
     elif args.source == "local":
         if not args.input_dir:

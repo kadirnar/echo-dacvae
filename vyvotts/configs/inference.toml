@@ -1,0 +1,62 @@
+[model]
+hf_id = "Vyvo/echo-ft"
+revision = "5eebf2d761495948c04194bf465c817a749ad45d"
+base_filename = "echodit_finetuned/final/flow_model/pytorch_model.bin"
+ema_filename = "echodit_finetuned/final/flow_model/pytorch_model_ema.bin"
+prefer_ema = true
+
+[codec]
+hf_id = "facebook/dacvae-watermarked"
+backend = "bundled"
+
+[duration]
+seconds_per_character = 0.08
+minimum_seconds = 1.5
+maximum_seconds = 30.0
+
+[optimization]
+compile = false
+cache_mode = "none"
+precision = "fp32"
+
+[profiles.quality]
+num_steps = 50
+solver = "heun"
+cfg_scale = 2.0
+cfg_mode = "independent"
+cfg_scale_text = 2.5
+cfg_scale_speaker = 2.0
+cfg_min_t = 0.15
+cfg_max_t = 0.95
+initial_noise_scale = 0.92
+temporal_rescale_k = 1.05
+temporal_rescale_sigma = 2.5
+target_latent_std = 0.74
+
+[profiles.balanced]
+num_steps = 32
+solver = "euler"
+cfg_scale = 2.0
+cfg_mode = "independent"
+cfg_scale_text = 2.5
+cfg_scale_speaker = 2.0
+cfg_min_t = 0.15
+cfg_max_t = 0.95
+initial_noise_scale = 0.92
+temporal_rescale_k = 1.05
+temporal_rescale_sigma = 2.5
+target_latent_std = 0.74
+
+[profiles.fast]
+num_steps = 16
+solver = "euler"
+cfg_scale = 2.0
+cfg_mode = "independent"
+cfg_scale_text = 2.5
+cfg_scale_speaker = 2.0
+cfg_min_t = 0.15
+cfg_max_t = 0.95
+initial_noise_scale = 0.92
+temporal_rescale_k = 1.05
+temporal_rescale_sigma = 2.5
+target_latent_std = 0.74

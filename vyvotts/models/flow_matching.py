@@ -1,6 +1,8 @@
 import torch
 import torch.nn as nn
 
+from vyvotts.voice import SPEAKER_CONDITIONING_VERSION, SPEAKER_PATCH_LAYOUT_VERSION
+
 from .dit import EchoDiT
 
 
@@ -25,7 +27,7 @@ class FlowMatchingEchoDiT(nn.Module):
         text_num_heads: int = 12,
         text_intermediate_size: int = 3072,
         #
-        speaker_patch_size: int = 8,
+        speaker_patch_size: int = 4,
         speaker_model_size: int = 512,
         speaker_num_layers: int = 4,
         speaker_num_heads: int = 8,
@@ -79,6 +81,18 @@ class FlowMatchingEchoDiT(nn.Module):
             self.register_buffer(
                 "null_speaker_embed", torch.zeros(1, latent_size, speaker_patch_size)
             )
+            self.register_buffer(
+                "speaker_conditioning_version",
+                torch.tensor(SPEAKER_CONDITIONING_VERSION, dtype=torch.int32),
+            )
+            self.register_buffer(
+                "speaker_patch_layout_version",
+                torch.tensor(SPEAKER_PATCH_LAYOUT_VERSION, dtype=torch.int32),
+            )
+            self.register_buffer(
+                "speaker_patch_size_metadata",
+                torch.tensor(speaker_patch_size, dtype=torch.int32),
+            )
 
     def forward(
         self,
@@ -88,6 +102,7 @@ class FlowMatchingEchoDiT(nn.Module):
         attention_mask: torch.Tensor | None = None,  # [B, L]
         speaker_latent: torch.Tensor | None = None,  # [B, D, T_speaker]
         use_cfg_dropout: bool = True,
+        speaker_mask: torch.Tensor | None = None,  # [B, T_speaker] or [B, L_speaker]
     ) -> torch.Tensor:
         """
         Forward pass for training.
@@ -99,6 +114,7 @@ class FlowMatchingEchoDiT(nn.Module):
             attention_mask: Text attention mask [B, L]
             speaker_latent: Speaker conditioning latents [B, D, T_speaker] (optional)
             use_cfg_dropout: Whether to apply CFG dropout
+            speaker_mask: Valid speaker frames or patches (optional)
 
         Returns:
             Predicted velocity [B, latent_size, T]
@@ -142,10 +158,45 @@ class FlowMatchingEchoDiT(nn.Module):
 
         # Speaker conditioning
         if self.use_speaker_conditioning and speaker_latent is not None:
-            # Speaker mask based on number of patches
+            if speaker_latent.shape[2] % self.dit.speaker_patch_size:
+                raise ValueError(
+                    f"Speaker latent has {speaker_latent.shape[2]} frames; expected a multiple "
+                    f"of patch size {self.dit.speaker_patch_size}."
+                )
             num_speaker_patches = speaker_latent.shape[2] // self.dit.speaker_patch_size
-            speaker_mask = torch.ones(B, num_speaker_patches, dtype=torch.bool, device=device)
-            kv_cache_speaker = self.dit.get_kv_cache_speaker(speaker_latent)
+            if speaker_mask is None:
+                speaker_attention_mask = torch.ones(
+                    B,
+                    num_speaker_patches,
+                    dtype=torch.bool,
+                    device=device,
+                )
+            else:
+                if speaker_mask.ndim != 2 or speaker_mask.shape[0] != B:
+                    raise ValueError(
+                        "speaker_mask must have shape [batch, frames] or [batch, patches]"
+                    )
+                speaker_attention_mask = speaker_mask.to(device=device, dtype=torch.bool)
+                if speaker_attention_mask.shape[1] == speaker_latent.shape[2]:
+                    # A partly valid patch is still attended. Remove invalid
+                    # frame values before packing so they cannot affect it.
+                    speaker_latent = speaker_latent.masked_fill(
+                        ~speaker_attention_mask[:, None, :],
+                        0.0,
+                    )
+                    speaker_attention_mask = speaker_attention_mask.reshape(
+                        B,
+                        num_speaker_patches,
+                        self.dit.speaker_patch_size,
+                    ).any(dim=-1)
+                elif speaker_attention_mask.shape[1] != num_speaker_patches:
+                    raise ValueError(
+                        "speaker_mask length must match the speaker frame or patch count"
+                    )
+            kv_cache_speaker = self.dit.get_kv_cache_speaker(
+                speaker_latent,
+                speaker_attention_mask,
+            )
         else:
             # Null speaker (no speaker conditioning)
             # Create null speaker with time dim = patch_size (minimum for patching)
@@ -154,17 +205,25 @@ class FlowMatchingEchoDiT(nn.Module):
                 if self.use_speaker_conditioning
                 else torch.zeros(B, self.latent_size, self.speaker_patch_size, device=device)
             )
-            kv_cache_speaker = self.dit.get_kv_cache_speaker(null_speaker)
             # Speaker mask: null_speaker has speaker_patch_size timesteps, which creates 1 patch
             num_null_patches = self.speaker_patch_size // self.dit.speaker_patch_size
-            speaker_mask = torch.ones(B, num_null_patches, dtype=torch.bool, device=device)
+            speaker_attention_mask = torch.ones(
+                B,
+                num_null_patches,
+                dtype=torch.bool,
+                device=device,
+            )
+            kv_cache_speaker = self.dit.get_kv_cache_speaker(
+                null_speaker,
+                speaker_attention_mask,
+            )
 
         # DiT forward
         velocity = self.dit(
             x=latents,
             t=timesteps,
             text_mask=text_mask,
-            speaker_mask=speaker_mask,
+            speaker_mask=speaker_attention_mask,
             kv_cache_text=kv_cache_text,
             kv_cache_speaker=kv_cache_speaker,
             start_pos=None,
@@ -185,6 +244,7 @@ class FlowMatchingEchoDiT(nn.Module):
         cfg_scale_text: float | None = None,
         cfg_scale_speaker: float | None = None,
         step_idx: int | None = None,
+        speaker_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """
         Forward pass with classifier-free guidance (inference).
@@ -205,6 +265,7 @@ class FlowMatchingEchoDiT(nn.Module):
             cfg_scale_text: Text guidance scale (for independent/alternating)
             cfg_scale_speaker: Speaker guidance scale (for independent/alternating)
             step_idx: Current step index (for alternating mode)
+            speaker_mask: Valid speaker frames or patches (optional)
 
         Returns:
             Guided velocity prediction [B, D, T]
@@ -217,6 +278,7 @@ class FlowMatchingEchoDiT(nn.Module):
                 attention_mask,
                 speaker_latent,
                 use_cfg_dropout=False,
+                speaker_mask=speaker_mask,
             )
 
         B = latents.shape[0]
@@ -226,6 +288,18 @@ class FlowMatchingEchoDiT(nn.Module):
         if cfg_scale_speaker is None:
             cfg_scale_speaker = cfg_scale
 
+        def null_speaker_like(reference: torch.Tensor | None) -> torch.Tensor | None:
+            if not self.use_speaker_conditioning or reference is None:
+                return None
+            null_speaker = self.null_speaker_embed.expand(B, -1, -1)
+            reference_frames = reference.shape[-1]
+            if null_speaker.shape[-1] < reference_frames:
+                null_speaker = torch.nn.functional.pad(
+                    null_speaker,
+                    (0, reference_frames - null_speaker.shape[-1]),
+                )
+            return null_speaker[..., :reference_frames]
+
         # Conditional prediction (always needed)
         v_cond = self.forward(
             latents,
@@ -234,18 +308,23 @@ class FlowMatchingEchoDiT(nn.Module):
             attention_mask,
             speaker_latent,
             use_cfg_dropout=False,
+            speaker_mask=speaker_mask,
         )
 
         if cfg_mode == "joint":
             # Joint unconditional: drop both text and speaker
             null_ids = torch.zeros_like(conditioning_ids)
             # Create null speaker if using speaker conditioning
-            null_speaker = None
-            if self.use_speaker_conditioning and speaker_latent is not None:
-                null_speaker = self.null_speaker_embed.expand(B, -1, -1)
+            null_speaker = null_speaker_like(speaker_latent)
 
             v_uncond = self.forward(
-                latents, null_ids, timesteps, attention_mask, null_speaker, use_cfg_dropout=False
+                latents,
+                null_ids,
+                timesteps,
+                attention_mask,
+                null_speaker,
+                use_cfg_dropout=False,
+                speaker_mask=speaker_mask,
             )
 
             # CFG: v = v_uncond + scale * (v_cond - v_uncond)
@@ -258,13 +337,17 @@ class FlowMatchingEchoDiT(nn.Module):
             # Unconditional text (keep speaker)
             null_ids = torch.zeros_like(conditioning_ids)
             v_uncond_text = self.forward(
-                latents, null_ids, timesteps, attention_mask, speaker_latent, use_cfg_dropout=False
+                latents,
+                null_ids,
+                timesteps,
+                attention_mask,
+                speaker_latent,
+                use_cfg_dropout=False,
+                speaker_mask=speaker_mask,
             )
 
             # Unconditional speaker (keep text)
-            null_speaker = None
-            if self.use_speaker_conditioning and speaker_latent is not None:
-                null_speaker = self.null_speaker_embed.expand(B, -1, -1)
+            null_speaker = null_speaker_like(speaker_latent)
 
             v_uncond_speaker = self.forward(
                 latents,
@@ -273,6 +356,7 @@ class FlowMatchingEchoDiT(nn.Module):
                 attention_mask,
                 null_speaker,
                 use_cfg_dropout=False,
+                speaker_mask=speaker_mask,
             )
 
             # Independent CFG formula
@@ -297,13 +381,12 @@ class FlowMatchingEchoDiT(nn.Module):
                     attention_mask,
                     speaker_latent,
                     use_cfg_dropout=False,
+                    speaker_mask=speaker_mask,
                 )
                 v_guided = v_cond + cfg_scale_text * (v_cond - v_uncond)
             else:
                 # Speaker guidance step
-                null_speaker = None
-                if self.use_speaker_conditioning and speaker_latent is not None:
-                    null_speaker = self.null_speaker_embed.expand(B, -1, -1)
+                null_speaker = null_speaker_like(speaker_latent)
 
                 v_uncond = self.forward(
                     latents,
@@ -312,6 +395,7 @@ class FlowMatchingEchoDiT(nn.Module):
                     attention_mask,
                     null_speaker,
                     use_cfg_dropout=False,
+                    speaker_mask=speaker_mask,
                 )
                 v_guided = v_cond + cfg_scale_speaker * (v_cond - v_uncond)
 

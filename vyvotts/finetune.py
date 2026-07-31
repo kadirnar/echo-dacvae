@@ -1,20 +1,37 @@
 import argparse
 import os
-from collections import OrderedDict
+from collections.abc import Sequence
 
 import torch
 import torch.distributed as dist
 import torch.nn as nn
-import wandb
-import yaml
-from datasets import load_from_disk
 from huggingface_hub import HfApi
-from transformers import Trainer, TrainingArguments
 
+from vyvotts.checkpoint import load_pretrained_checkpoint
 from vyvotts.dacvae import load_dacvae
 from vyvotts.dataset.data_collator import FlowMatchingDataCollator
 from vyvotts.losses.flow_matching_loss import FlowMatchingLoss
 from vyvotts.models.flow_matching import create_flow_matching_echodit
+from vyvotts.training_utils import (
+    freeze_layers,
+    resolve_speaker_training_options,
+    validate_tts_dataset,
+)
+
+_TRAINING_IMPORT_ERROR: Exception | None = None
+try:
+    import wandb
+    import yaml
+    from datasets import load_from_disk
+    from transformers import Trainer, TrainingArguments
+except (ImportError, RuntimeError) as exc:
+    # Keep command help available without importing the optional training stack.
+    _TRAINING_IMPORT_ERROR = exc
+    wandb = None
+    yaml = None
+    load_from_disk = None
+    TrainingArguments = None
+    Trainer = object
 
 
 class EMAModel:
@@ -30,8 +47,8 @@ class EMAModel:
     def __init__(self, model: nn.Module, decay: float = 0.9999, device: str = "cuda"):
         self.decay = decay
         self.device = device
-        self.shadow = OrderedDict()
-        self.backup = OrderedDict()
+        self.shadow = {}
+        self.backup = {}
 
         for name, param in model.named_parameters():
             if param.requires_grad:
@@ -59,7 +76,7 @@ class EMAModel:
         for name, param in model.named_parameters():
             if name in self.backup:
                 param.data = self.backup[name]
-        self.backup = OrderedDict()
+        self.backup = {}
 
     def state_dict(self):
         return {"shadow": self.shadow, "decay": self.decay}
@@ -110,14 +127,16 @@ class EchoDiTFineTuner(Trainer):
         conditioning_mask = inputs.get("conditioning_mask", None)
         latent_mask = inputs.get("latent_mask", None)
         speaker_latent = inputs.get("speaker_latents", None)
+        speaker_mask = inputs.get("speaker_mask", None)
 
         loss = self.flow_loss_fn(
-            model,
-            latents,
-            conditioning_ids,
-            conditioning_mask,
-            latent_mask,
-            speaker_latent,
+            model=model,
+            latents=latents,
+            conditioning_ids=conditioning_ids,
+            conditioning_mask=conditioning_mask,
+            latent_mask=latent_mask,
+            speaker_latent=speaker_latent,
+            speaker_mask=speaker_mask,
         )
 
         # Update EMA (on all GPUs for parallel training)
@@ -187,100 +206,8 @@ class EchoDiTFineTuner(Trainer):
             print(f"Model saved to {flow_model_dir}")
 
 
-def freeze_layers(model: nn.Module, config: dict) -> dict:
-    """
-    Freeze model layers based on config.
-
-    Returns dict with frozen/trainable parameter counts.
-    """
-    freeze_text = config.get("freeze_text_encoder", False)
-    freeze_speaker = config.get("freeze_speaker_encoder", True)
-    freeze_first_n = config.get("freeze_first_n_layers", 0)
-
-    frozen_params = 0
-    trainable_params = 0
-
-    for name, param in model.named_parameters():
-        should_freeze = False
-
-        # Freeze text encoder
-        if freeze_text and "text_encoder" in name:
-            should_freeze = True
-
-        # Freeze speaker encoder
-        if freeze_speaker and "speaker_encoder" in name:
-            should_freeze = True
-
-        # Freeze first N DiT layers
-        if freeze_first_n > 0 and "layers." in name:
-            # Extract layer index from name like "layers.0.attn..."
-            try:
-                layer_idx = int(name.split("layers.")[1].split(".")[0])
-                if layer_idx < freeze_first_n:
-                    should_freeze = True
-            except (IndexError, ValueError):
-                pass
-
-        if should_freeze:
-            param.requires_grad = False
-            frozen_params += param.numel()
-        else:
-            param.requires_grad = True
-            trainable_params += param.numel()
-
-    return {
-        "frozen_params": frozen_params,
-        "trainable_params": trainable_params,
-        "frozen_ratio": frozen_params / (frozen_params + trainable_params),
-    }
-
-
-def load_pretrained_checkpoint(model: nn.Module, checkpoint_path: str, strict: bool = True):
-    """
-    Load pretrained checkpoint into model.
-
-    Args:
-        model: Target model
-        checkpoint_path: Path to checkpoint
-        strict: Whether to require exact match
-
-    Returns:
-        Load result info
-    """
-    if not os.path.exists(checkpoint_path):
-        raise FileNotFoundError(f"Checkpoint not found: {checkpoint_path}")
-
-    print(f"Loading pretrained checkpoint: {checkpoint_path}")
-    state_dict = torch.load(
-        checkpoint_path,
-        map_location="cpu",
-        weights_only=True,
-    )
-
-    # Handle different checkpoint formats
-    if "model_state_dict" in state_dict:
-        state_dict = state_dict["model_state_dict"]
-    elif "state_dict" in state_dict:
-        state_dict = state_dict["state_dict"]
-
-    # Remove 'module.' prefix if present (from DDP)
-    new_state_dict = OrderedDict()
-    for k, v in state_dict.items():
-        name = k.replace("module.", "") if k.startswith("module.") else k
-        new_state_dict[name] = v
-
-    result = model.load_state_dict(new_state_dict, strict=strict)
-
-    if result.missing_keys:
-        print(f"Warning: Missing keys: {result.missing_keys}")
-    if result.unexpected_keys:
-        print(f"Warning: Unexpected keys: {result.unexpected_keys}")
-
-    return result
-
-
-def main():
-    """Main fine-tuning function."""
+def build_parser() -> argparse.ArgumentParser:
+    """Build the fine-tuning CLI without requiring optional dependencies."""
     parser = argparse.ArgumentParser(description="Fine-tune EchoDiT TTS model")
     parser.add_argument(
         "--config",
@@ -288,10 +215,20 @@ def main():
         default=os.path.join(os.path.dirname(__file__), "configs/finetune_config.yaml"),
         help="Path to config file",
     )
-    args = parser.parse_args()
+    return parser
+
+
+def main(argv: Sequence[str] | None = None):
+    """Main fine-tuning function."""
+    args = build_parser().parse_args(argv)
+    if _TRAINING_IMPORT_ERROR is not None:
+        raise RuntimeError(
+            "Fine-tuning dependencies are unavailable. Install the bounded training "
+            "stack with `pip install 'vyvotts[train]'`."
+        ) from _TRAINING_IMPORT_ERROR
 
     # Load config
-    with open(args.config) as f:
+    with open(args.config, encoding="utf-8") as f:
         config = yaml.safe_load(f)
 
     # Initialize distributed training FIRST (before any CUDA operations)
@@ -325,7 +262,15 @@ def main():
         print("\nCreating EchoDiT model...")
 
     # Create model on CPU first, then move to correct GPU
-    use_speaker_conditioning = config.get("use_speaker_conditioning", True)
+    pretrained_path = config.get("pretrained_checkpoint")
+    (
+        use_speaker_conditioning,
+        initialize_speaker_conditioning,
+        speaker_patch_size,
+    ) = resolve_speaker_training_options(
+        config,
+        pretrained_checkpoint=pretrained_path,
+    )
     flow_model = create_flow_matching_echodit(
         latent_size=config["dacvae_latent_dim"],
         model_size=config["model_size"],
@@ -337,7 +282,7 @@ def main():
         text_num_layers=config["text_num_layers"],
         text_num_heads=config["text_num_heads"],
         text_intermediate_size=config["text_intermediate_size"],
-        speaker_patch_size=config.get("speaker_patch_size", 8),
+        speaker_patch_size=speaker_patch_size,
         speaker_model_size=config.get("speaker_model_size", 512),
         speaker_num_layers=config.get("speaker_num_layers", 4),
         speaker_num_heads=config.get("speaker_num_heads", 8),
@@ -354,9 +299,14 @@ def main():
         print(f"Speaker conditioning: {'ENABLED' if use_speaker_conditioning else 'DISABLED'}")
 
     # Load pretrained checkpoint (on CPU to avoid GPU 0 memory spike)
-    pretrained_path = config.get("pretrained_checkpoint")
     if pretrained_path:
-        load_pretrained_checkpoint(flow_model, pretrained_path, strict=True)
+        print(f"Loading pretrained checkpoint: {pretrained_path}")
+        load_pretrained_checkpoint(
+            flow_model,
+            pretrained_path,
+            strict=not initialize_speaker_conditioning,
+            initialize_speaker_conditioning=initialize_speaker_conditioning,
+        )
         if is_main:
             print("Pretrained checkpoint loaded successfully!")
     else:
@@ -424,12 +374,20 @@ def main():
     if is_main:
         print(f"\nLoading prepared dataset from: {tts_dataset_local}")
     ds_tts = load_from_disk(tts_dataset_local)
+    validate_tts_dataset(
+        ds_tts,
+        latent_size=config["dacvae_latent_dim"],
+        use_speaker_conditioning=use_speaker_conditioning,
+    )
 
     if is_main:
         print(f"Dataset size: {len(ds_tts)} samples")
 
     # Data collator
-    data_collator = FlowMatchingDataCollator(pad_token=config["pad_token"])
+    data_collator = FlowMatchingDataCollator(
+        pad_token=config["pad_token"],
+        speaker_patch_size=speaker_patch_size,
+    )
 
     # Set wandb env vars
     os.environ["WANDB_PROJECT"] = config["project_name"]
