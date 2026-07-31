@@ -1,98 +1,36 @@
+import argparse
 import os
+from collections.abc import Sequence
 
 import torch
-import torch.nn as nn
-import wandb
-import yaml
-from datasets import load_dataset, load_from_disk
 from huggingface_hub import HfApi, snapshot_download
-from transformers import Trainer, TrainingArguments
 
 from vyvotts.dacvae import load_dacvae
 from vyvotts.dataset.data_collator import FlowMatchingDataCollator
 from vyvotts.losses.flow_matching_loss import FlowMatchingLoss
-
-# EchoDiT flow matching imports
 from vyvotts.models.flow_matching import create_flow_matching_echodit
+from vyvotts.training_utils import (
+    freeze_layers,
+    resolve_speaker_training_options,
+    validate_tts_dataset,
+)
 
-# Configuration
-config_file = os.path.join(os.path.dirname(__file__), "configs/echodit_config.yaml")
-
-with open(config_file) as file:
-    config = yaml.safe_load(file)
-
-
-def freeze_layers(model: nn.Module, config: dict) -> dict:
-    """
-    Freeze model layers based on config.
-
-    Args:
-        model: The model to freeze layers in
-        config: Configuration dict with freezing options:
-            - freeze_text_encoder: Whether to freeze text encoder (default: False)
-            - freeze_speaker_encoder: Whether to freeze speaker encoder (default: True)
-            - freeze_first_n_layers: Number of first DiT layers to freeze (default: 0)
-
-    Returns:
-        Dict with frozen/trainable parameter counts.
-    """
-    freeze_text = config.get("freeze_text_encoder", False)
-    freeze_speaker = config.get("freeze_speaker_encoder", True)
-    freeze_first_n = config.get("freeze_first_n_layers", 0)
-
-    frozen_params = 0
-    trainable_params = 0
-
-    for name, param in model.named_parameters():
-        should_freeze = False
-
-        # Freeze text encoder
-        if freeze_text and "text_encoder" in name:
-            should_freeze = True
-
-        # Freeze speaker encoder
-        if freeze_speaker and "speaker_encoder" in name:
-            should_freeze = True
-
-        # Freeze first N DiT layers
-        if freeze_first_n > 0 and "layers." in name:
-            # Extract layer index from name like "layers.0.attn..."
-            try:
-                layer_idx = int(name.split("layers.")[1].split(".")[0])
-                if layer_idx < freeze_first_n:
-                    should_freeze = True
-            except (IndexError, ValueError):
-                pass
-
-        if should_freeze:
-            param.requires_grad = False
-            frozen_params += param.numel()
-        else:
-            param.requires_grad = True
-            trainable_params += param.numel()
-
-    return {
-        "frozen_params": frozen_params,
-        "trainable_params": trainable_params,
-        "frozen_ratio": frozen_params / (frozen_params + trainable_params)
-        if (frozen_params + trainable_params) > 0
-        else 0,
-    }
-
-
-# Extract configuration
-tts_dataset_name = config["TTS_dataset"]
-
-run_name = config["run_name"]
-project_name = config["project_name"]
-save_folder = config["save_folder"]
-
-epochs = config["epochs"]
-batch_size = config["batch_size"]
-save_steps = config["save_steps"]
-pad_token = config["pad_token"]
-number_processes = config["number_processes"]
-learning_rate = config["learning_rate"]
+_TRAINING_IMPORT_ERROR: Exception | None = None
+try:
+    import wandb
+    import yaml
+    from datasets import load_dataset, load_from_disk
+    from transformers import Trainer, TrainingArguments
+except (ImportError, RuntimeError) as exc:
+    # Keep ``python -m vyvotts.train --help`` usable in the lightweight
+    # inference install. Actual training still fails early with a useful hint.
+    _TRAINING_IMPORT_ERROR = exc
+    wandb = None
+    yaml = None
+    load_dataset = None
+    load_from_disk = None
+    TrainingArguments = None
+    Trainer = object
 
 
 class EchoDiTTrainer(Trainer):
@@ -108,26 +46,33 @@ class EchoDiTTrainer(Trainer):
     def __init__(
         self,
         dacvae=None,  # For validation (optional)
+        training_config: dict | None = None,
         *args,
         **kwargs,
     ):
         super().__init__(*args, **kwargs)
+        if training_config is None:
+            raise ValueError("training_config is required")
 
         self.flow_model = self.model  # Get model from parent Trainer
         self.dacvae = dacvae
+        self.training_config = training_config
 
         # Flow matching loss with stratified logit-normal timestep distribution
         self.flow_loss_fn = FlowMatchingLoss(
-            sigma_min=config.get("flow_sigma_min", 1e-4),
-            velocity_weighted=config.get("flow_velocity_weighted", False),
-            timestep_distribution=config.get("timestep_distribution", "stratified_logit_normal"),
-            logit_normal_loc=config.get("logit_normal_loc", 0.0),
-            logit_normal_scale=config.get("logit_normal_scale", 1.0),
-            num_strata=config.get("num_strata", 10),
+            sigma_min=training_config.get("flow_sigma_min", 1e-4),
+            velocity_weighted=training_config.get("flow_velocity_weighted", False),
+            timestep_distribution=training_config.get(
+                "timestep_distribution",
+                "stratified_logit_normal",
+            ),
+            logit_normal_loc=training_config.get("logit_normal_loc", 0.0),
+            logit_normal_scale=training_config.get("logit_normal_scale", 1.0),
+            num_strata=training_config.get("num_strata", 10),
         )
 
         # HuggingFace API for model saving
-        self.repo_id = save_folder
+        self.repo_id = training_config["save_folder"]
         self.api = HfApi()
 
     def compute_loss(self, model, inputs, return_outputs=False, num_items_in_batch=None):
@@ -146,14 +91,16 @@ class EchoDiTTrainer(Trainer):
         conditioning_mask = inputs.get("conditioning_mask", None)
         latent_mask = inputs.get("latent_mask", None)
         speaker_latent = inputs.get("speaker_latents", None)
+        speaker_mask = inputs.get("speaker_mask", None)
 
         loss = self.flow_loss_fn(
-            model,
-            latents,
-            conditioning_ids,
-            conditioning_mask,
-            latent_mask,
-            speaker_latent,
+            model=model,
+            latents=latents,
+            conditioning_ids=conditioning_ids,
+            conditioning_mask=conditioning_mask,
+            latent_mask=latent_mask,
+            speaker_latent=speaker_latent,
+            speaker_mask=speaker_mask,
         )
 
         # Log flow loss to wandb (only if wandb is initialized by Trainer)
@@ -190,8 +137,36 @@ class EchoDiTTrainer(Trainer):
             print(f"Model saved to {flow_model_dir}")
 
 
-def main():
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="Train EchoDiT with flow matching")
+    parser.add_argument(
+        "--config",
+        default=os.path.join(os.path.dirname(__file__), "configs/echodit_config.yaml"),
+        help="Path to the EchoDiT YAML training config",
+    )
+    return parser
+
+
+def main(argv: Sequence[str] | None = None):
     """Main training function."""
+    args = build_parser().parse_args(argv)
+    if _TRAINING_IMPORT_ERROR is not None:
+        raise RuntimeError(
+            "Training dependencies are unavailable. Install the bounded training "
+            "stack with `pip install 'vyvotts[train]'`."
+        ) from _TRAINING_IMPORT_ERROR
+    with open(args.config, encoding="utf-8") as file:
+        config = yaml.safe_load(file)
+
+    tts_dataset_name = config["TTS_dataset"]
+    run_name = config["run_name"]
+    project_name = config["project_name"]
+    save_folder = config["save_folder"]
+    epochs = config["epochs"]
+    batch_size = config["batch_size"]
+    save_steps = config["save_steps"]
+    pad_token = config["pad_token"]
+    learning_rate = config["learning_rate"]
 
     print("=" * 80)
     print("EchoDiT Flow Matching TTS Training")
@@ -215,7 +190,7 @@ def main():
 
     # Initialize EchoDiT flow matching model for TTS
     print("Loading EchoDiT flow matching model...")
-    use_speaker_conditioning = config.get("use_speaker_conditioning", True)
+    use_speaker_conditioning, _, speaker_patch_size = resolve_speaker_training_options(config)
     flow_model = create_flow_matching_echodit(
         latent_size=config["dacvae_latent_dim"],
         model_size=config["model_size"],
@@ -227,7 +202,7 @@ def main():
         text_num_layers=config["text_num_layers"],
         text_num_heads=config["text_num_heads"],
         text_intermediate_size=config["text_intermediate_size"],
-        speaker_patch_size=config.get("speaker_patch_size", 8),
+        speaker_patch_size=speaker_patch_size,
         speaker_model_size=config.get("speaker_model_size", 512),
         speaker_num_layers=config.get("speaker_num_layers", 4),
         speaker_num_heads=config.get("speaker_num_heads", 8),
@@ -250,15 +225,14 @@ def main():
         print(f"  {k}: {v / 1e6:.2f}M")
 
     # Apply layer freezing based on config
-    # By default: freeze_text_encoder=False (text encoder IS trained)
-    #             freeze_speaker_encoder=True (speaker encoder is NOT trained)
+    # By default both encoders remain trainable.
     print("\nApplying layer freezing configuration...")
     freeze_info = freeze_layers(flow_model, config)
     print(
         f"  Text encoder training: {'DISABLED' if config.get('freeze_text_encoder', False) else 'ENABLED'}"
     )
     print(
-        f"  Speaker encoder training: {'DISABLED' if config.get('freeze_speaker_encoder', True) else 'ENABLED'}"
+        f"  Speaker encoder training: {'DISABLED' if config.get('freeze_speaker_encoder', False) else 'ENABLED'}"
     )
     print(f"  Frozen parameters: {freeze_info['frozen_params'] / 1e6:.2f}M")
     print(f"  Trainable parameters: {freeze_info['trainable_params'] / 1e6:.2f}M")
@@ -304,9 +278,17 @@ def main():
         ds_tts = load_dataset(tts_dataset_name, split="train")
 
     print(f"TTS dataset: {len(ds_tts)} samples")
+    validate_tts_dataset(
+        ds_tts,
+        latent_size=config["dacvae_latent_dim"],
+        use_speaker_conditioning=use_speaker_conditioning,
+    )
 
     # Data collator
-    data_collator = FlowMatchingDataCollator(pad_token=pad_token)
+    data_collator = FlowMatchingDataCollator(
+        pad_token=pad_token,
+        speaker_patch_size=speaker_patch_size,
+    )
 
     # Set wandb environment variables for Trainer
     os.environ["WANDB_PROJECT"] = project_name
@@ -340,6 +322,7 @@ def main():
     trainer = EchoDiTTrainer(
         model=flow_model,  # Pass as 'model' for Trainer class
         dacvae=dacvae,
+        training_config=config,
         args=training_args,
         train_dataset=ds_tts,
         data_collator=data_collator,

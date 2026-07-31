@@ -31,7 +31,7 @@ warnings.filterwarnings("ignore", category=FutureWarning)
 # =============================================================================
 # Configuration - Modify these parameters as needed
 # =============================================================================
-OUTPUT_DIR = "/scratch/huggingface/emilia-dacvae_tokenized"
+OUTPUT_DIR = "./data/emilia-dacvae-tokenized"
 LANGUAGE = "EN"  # EN, ZH, DE, FR, JA, KO
 DATASET_TYPE = "Emilia"  # Emilia or Emilia-YODAS
 DACVAE_MODEL = "facebook/dacvae-watermarked"
