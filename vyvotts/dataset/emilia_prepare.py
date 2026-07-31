@@ -28,19 +28,6 @@ warnings.filterwarnings("ignore", category=UserWarning, module="torchaudio")
 warnings.filterwarnings("ignore", category=FutureWarning)
 
 
-# =============================================================================
-# Configuration - Modify these parameters as needed
-# =============================================================================
-OUTPUT_DIR = "./data/emilia-dacvae-tokenized"
-LANGUAGE = "EN"  # EN, ZH, DE, FR, JA, KO
-DATASET_TYPE = "Emilia"  # Emilia or Emilia-YODAS
-DACVAE_MODEL = "facebook/dacvae-watermarked"
-DACVAE_BACKEND = "bundled"
-BATCH_SIZE = 1000
-MAX_SAMPLES = None  # Set to a number to limit samples, None for all
-# =============================================================================
-
-
 def setup_distributed():
     """Setup distributed training if available."""
     if "LOCAL_RANK" in os.environ:
@@ -352,15 +339,3 @@ def prepare_emilia_dataset(
             print(f"  Special tokens: {START_OF_TEXT} to {PAD_TOKEN}")
 
     cleanup_distributed()
-
-
-if __name__ == "__main__":
-    prepare_emilia_dataset(
-        output_dir=OUTPUT_DIR,
-        language=LANGUAGE,
-        dataset_type=DATASET_TYPE,
-        dacvae_model=DACVAE_MODEL,
-        dacvae_backend=DACVAE_BACKEND,
-        batch_size=BATCH_SIZE,
-        max_samples=MAX_SAMPLES,
-    )

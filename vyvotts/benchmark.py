@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import argparse
 import json
 from datetime import datetime, timezone
 from pathlib import Path
@@ -68,122 +67,90 @@ def _run_once(
     return audio, timings
 
 
-def build_parser() -> argparse.ArgumentParser:
-    settings = load_inference_settings()
-    parser = argparse.ArgumentParser(
-        description=(
-            "Benchmark the first completed latent step (TTFT) and complete "
-            "waveform availability (TTFA)."
+def run_benchmark(
+    *,
+    checkpoint: str | Path = MAIN_MODEL_HF_ID,
+    model_hf_id: str | None = None,
+    model_revision: str | None = None,
+    dacvae_model: str | Path = DEFAULT_DACVAE_HF_ID,
+    dacvae_backend: str = "bundled",
+    device: str = "cuda",
+    text: str = "The quick brown fox jumps over the lazy dog.",
+    profile: str = "fast",
+    duration: float | None = None,
+    num_steps: int | None = None,
+    solver: str | None = None,
+    cfg_scale: float | None = None,
+    cfg_mode: str | None = None,
+    warmup_runs: int = 2,
+    runs: int = 30,
+    seed: int = 1234,
+    compile_model: bool = False,
+    base_weights: bool = False,
+    cache_mode: str = "none",
+    output: str | Path = "benchmark_results.json",
+    save_audio: str | Path | None = None,
+) -> dict[str, object]:
+    """Run the TTFT/TTFA benchmark and return its serializable result.
+
+    Pass an explicit output path to place the JSON elsewhere; ``save_audio``
+    additionally saves the final measured waveform.
+    """
+    if duration is not None and duration <= 0:
+        raise ValueError("duration must be positive.")
+    if num_steps is not None and num_steps <= 0:
+        raise ValueError("num_steps must be positive.")
+    if warmup_runs < 0 or runs <= 0:
+        raise ValueError("warmup_runs must be non-negative and runs must be positive.")
+    if dacvae_backend not in DACVAE_BACKENDS:
+        raise ValueError(
+            f"Unknown DACVAE backend {dacvae_backend!r}; expected one of {DACVAE_BACKENDS}."
         )
-    )
-    parser.add_argument(
-        "--checkpoint",
-        default=MAIN_MODEL_HF_ID,
-        help=f"Local checkpoint/snapshot or HF model ID (default: {MAIN_MODEL_HF_ID})",
-    )
-    parser.add_argument(
-        "--model-hf-id",
-        help="HF model ID to record when --checkpoint is a local path.",
-    )
-    parser.add_argument(
-        "--model-revision",
-        help="Pinned HF revision corresponding to the selected checkpoint.",
-    )
-    parser.add_argument(
-        "--dacvae-model",
-        default=DEFAULT_DACVAE_HF_ID,
-        help=f"Local codec checkpoint or HF model ID (default: {DEFAULT_DACVAE_HF_ID})",
-    )
-    parser.add_argument(
-        "--dacvae-backend",
-        choices=DACVAE_BACKENDS,
-        default="bundled",
-    )
-    parser.add_argument("--device", default="cuda")
-    parser.add_argument("--text", default="The quick brown fox jumps over the lazy dog.")
-    parser.add_argument(
-        "--profile",
-        choices=tuple(settings.profiles),
-        default="fast",
-        help="Meaningful generation profile (default: fast)",
-    )
-    parser.add_argument("--duration", type=float)
-    parser.add_argument("--num-steps", type=int, help="Override the profile step count")
-    parser.add_argument("--solver", choices=("euler", "heun", "rk4"))
-    parser.add_argument("--cfg-scale", type=float, help="Override the profile CFG scale")
-    parser.add_argument(
-        "--cfg-mode",
-        choices=("joint", "independent", "alternating"),
-        help="Override the profile CFG mode",
-    )
-    parser.add_argument("--warmup-runs", type=int, default=2)
-    parser.add_argument("--runs", type=int, default=30)
-    parser.add_argument("--seed", type=int, default=1234)
-    parser.add_argument("--compile", action="store_true", dest="compile_model")
-    parser.add_argument(
-        "--base-weights",
-        action="store_true",
-        help="Use base weights instead of preferring the EMA overlay",
-    )
-    parser.add_argument(
-        "--cache-mode",
-        choices=("none", "fast", "ultra"),
-        default="none",
-    )
-    parser.add_argument(
-        "--output",
-        type=Path,
-        default=Path("benchmark_results.json"),
-    )
-    parser.add_argument("--save-audio", type=Path)
-    return parser
+    if cache_mode not in ("none", "fast", "ultra"):
+        raise ValueError("cache_mode must be one of: 'none', 'fast', or 'ultra'.")
 
-
-def main() -> None:
-    args = build_parser().parse_args()
-    if args.duration is not None and args.duration <= 0:
-        raise ValueError("--duration must be positive.")
-    if args.num_steps is not None and args.num_steps <= 0:
-        raise ValueError("--num-steps must be positive.")
-    if args.warmup_runs < 0 or args.runs <= 0:
-        raise ValueError("--warmup-runs must be non-negative and --runs must be positive.")
+    requested_checkpoint = str(checkpoint)
+    requested_dacvae_model = str(dacvae_model)
+    output_path = Path(output)
+    save_audio_path = Path(save_audio) if save_audio is not None else None
 
     config = (
         load_inference_settings()
-        .profile(args.profile)
+        .profile(profile)
         .with_overrides(
-            num_steps=args.num_steps,
-            solver=args.solver,
-            cfg_scale=args.cfg_scale,
-            cfg_mode=args.cfg_mode,
+            num_steps=num_steps,
+            solver=solver,
+            cfg_scale=cfg_scale,
+            cfg_mode=cfg_mode,
         )
     )
 
-    requested_checkpoint = args.checkpoint
     checkpoint_path = resolve_flow_checkpoint(
         requested_checkpoint,
-        prefer_ema=not args.base_weights,
+        prefer_ema=not base_weights,
     )
     if _is_hf_id(requested_checkpoint):
-        model_hf_id = requested_checkpoint
-        model_revision = args.model_revision or (
-            MAIN_MODEL_REVISION if model_hf_id == MAIN_MODEL_HF_ID else _hub_revision(model_hf_id)
+        resolved_model_hf_id = requested_checkpoint
+        resolved_model_revision = model_revision or (
+            MAIN_MODEL_REVISION
+            if resolved_model_hf_id == MAIN_MODEL_HF_ID
+            else _hub_revision(resolved_model_hf_id)
         )
     else:
-        model_hf_id = args.model_hf_id
-        model_revision = args.model_revision
+        resolved_model_hf_id = model_hf_id
+        resolved_model_revision = model_revision
 
-    dacvae_hf_id = args.dacvae_model if _is_hf_id(args.dacvae_model) else None
+    dacvae_hf_id = requested_dacvae_model if _is_hf_id(requested_dacvae_model) else None
     dacvae_revision = _hub_revision(dacvae_hf_id) if dacvae_hf_id else None
 
     tts = RealtimeTTSInference(
         flow_model_path=str(checkpoint_path),
-        dacvae_model=args.dacvae_model,
-        dacvae_backend=args.dacvae_backend,
-        device=args.device,
-        compile_model=args.compile_model,
-        cache_mode=args.cache_mode,
-        prefer_ema=not args.base_weights,
+        dacvae_model=requested_dacvae_model,
+        dacvae_backend=dacvae_backend,
+        device=device,
+        compile_model=compile_model,
+        cache_mode=cache_mode,
+        prefer_ema=not base_weights,
     )
     effective_cfg = tts._effective_cfg(
         cfg_scale=config.cfg_scale,
@@ -198,24 +165,24 @@ def main() -> None:
 
     warmups = []
     audio = None
-    for index in range(args.warmup_runs):
+    for index in range(warmup_runs):
         audio, timings = _run_once(
             tts,
-            text=args.text,
-            duration=args.duration,
+            text=text,
+            duration=duration,
             config=config,
-            seed=args.seed + index,
+            seed=seed + index,
         )
         warmups.append({"run": index + 1, **timings})
 
     measurements = []
-    for index in range(args.runs):
+    for index in range(runs):
         audio, timings = _run_once(
             tts,
-            text=args.text,
-            duration=args.duration,
+            text=text,
+            duration=duration,
             config=config,
-            seed=args.seed + args.warmup_runs + index,
+            seed=seed + warmup_runs + index,
         )
         measurements.append({"run": index + 1, **timings})
 
@@ -248,7 +215,7 @@ def main() -> None:
         except Exception:
             dacvae_artifact = None
     else:
-        candidate = Path(args.dacvae_model).expanduser()
+        candidate = Path(requested_dacvae_model).expanduser()
         if candidate.is_dir():
             candidate = candidate / "weights.pth"
         if candidate.is_file():
@@ -256,8 +223,13 @@ def main() -> None:
 
     selected_checkpoint_label = (
         MAIN_MODEL_EMA_FILENAME
-        if model_hf_id == MAIN_MODEL_HF_ID and checkpoint_path.name == "pytorch_model_ema.bin"
-        else (MAIN_MODEL_BASE_FILENAME if model_hf_id == MAIN_MODEL_HF_ID else checkpoint_path.name)
+        if resolved_model_hf_id == MAIN_MODEL_HF_ID
+        and checkpoint_path.name == "pytorch_model_ema.bin"
+        else (
+            MAIN_MODEL_BASE_FILENAME
+            if resolved_model_hf_id == MAIN_MODEL_HF_ID
+            else checkpoint_path.name
+        )
     )
     model_artifacts = {
         "selected": file_metadata(checkpoint_path, label=selected_checkpoint_label),
@@ -267,14 +239,14 @@ def main() -> None:
         if base_checkpoint.is_file():
             base_label = (
                 MAIN_MODEL_BASE_FILENAME
-                if model_hf_id == MAIN_MODEL_HF_ID
+                if resolved_model_hf_id == MAIN_MODEL_HF_ID
                 else base_checkpoint.name
             )
             model_artifacts["base"] = file_metadata(base_checkpoint, label=base_label)
 
-    if args.save_audio is not None:
-        args.save_audio.parent.mkdir(parents=True, exist_ok=True)
-        tts.save_audio(audio, str(args.save_audio))
+    if save_audio_path is not None:
+        save_audio_path.parent.mkdir(parents=True, exist_ok=True)
+        tts.save_audio(audio, str(save_audio_path))
 
     result = {
         "schema_version": 2,
@@ -291,17 +263,17 @@ def main() -> None:
             "streaming": False,
         },
         "model": {
-            "hf_id": model_hf_id,
+            "hf_id": resolved_model_hf_id,
             "requested_source": requested_checkpoint,
-            "revision": model_revision,
+            "revision": resolved_model_revision,
             "artifacts": model_artifacts,
             "dtype": str(next(tts.flow_model.parameters()).dtype),
         },
         "dacvae": {
             "hf_id": dacvae_hf_id,
-            "requested_source": args.dacvae_model,
+            "requested_source": requested_dacvae_model,
             "revision": dacvae_revision,
-            "backend": args.dacvae_backend,
+            "backend": dacvae_backend,
             "sample_rate": int(tts.sample_rate),
             "hop_length": int(tts.hop_length),
             "artifact": (
@@ -311,9 +283,9 @@ def main() -> None:
             ),
         },
         "configuration": {
-            "text": args.text,
-            "profile": args.profile,
-            "requested_duration_s": args.duration,
+            "text": text,
+            "profile": profile,
+            "requested_duration_s": duration,
             "actual_duration_s": audio.numel() / tts.sample_rate,
             "num_steps": config.num_steps,
             "solver": config.solver,
@@ -331,12 +303,12 @@ def main() -> None:
             "temporal_rescale_k": config.temporal_rescale_k,
             "temporal_rescale_sigma": config.temporal_rescale_sigma,
             "target_latent_std": config.target_latent_std,
-            "prefer_ema": not args.base_weights,
-            "compile_model": args.compile_model,
-            "cache_mode": args.cache_mode,
-            "warmup_runs": args.warmup_runs,
-            "measured_runs": args.runs,
-            "seed": args.seed,
+            "prefer_ema": not base_weights,
+            "compile_model": compile_model,
+            "cache_mode": cache_mode,
+            "warmup_runs": warmup_runs,
+            "measured_runs": runs,
+            "seed": seed,
         },
         "environment": environment(),
         "source_sha256": source_hashes,
@@ -350,8 +322,8 @@ def main() -> None:
             "peak": float(audio.abs().max()),
             "rms": float(audio.square().mean().sqrt()),
             "artifact": (
-                file_metadata(args.save_audio, label=str(args.save_audio))
-                if args.save_audio is not None
+                file_metadata(save_audio_path, label=str(save_audio_path))
+                if save_audio_path is not None
                 else None
             ),
         },
@@ -361,13 +333,10 @@ def main() -> None:
             tts.device
         )
 
-    args.output.parent.mkdir(parents=True, exist_ok=True)
-    args.output.write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    output_path.write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
 
-    print(f"Results saved to {args.output}")
+    print(f"Results saved to {output_path}")
     print(f"TTFT median: {summary['ttft']['median_s']:.6f}s")
     print(f"TTFA median: {summary['ttfa']['median_s']:.6f}s")
-
-
-if __name__ == "__main__":
-    main()
+    return result

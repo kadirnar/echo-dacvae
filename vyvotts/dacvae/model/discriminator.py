@@ -216,14 +216,3 @@ class Discriminator(ml.BaseModel):
         x = self.preprocess(x)
         fmaps = [d(x) for d in self.discriminators]
         return fmaps
-
-
-if __name__ == "__main__":
-    disc = Discriminator()
-    x = torch.zeros(1, 1, 44100)
-    results = disc(x)
-    for i, result in enumerate(results):
-        print(f"disc{i}")
-        for i, r in enumerate(result):
-            print(r.shape, r.mean(), r.min(), r.max())
-        print()

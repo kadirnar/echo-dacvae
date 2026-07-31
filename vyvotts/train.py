@@ -1,6 +1,4 @@
-import argparse
 import os
-from collections.abc import Sequence
 
 import torch
 from huggingface_hub import HfApi, snapshot_download
@@ -22,8 +20,8 @@ try:
     from datasets import load_dataset, load_from_disk
     from transformers import Trainer, TrainingArguments
 except (ImportError, RuntimeError) as exc:
-    # Keep ``python -m vyvotts.train --help`` usable in the lightweight
-    # inference install. Actual training still fails early with a useful hint.
+    # Keep the module importable in the lightweight inference install. Calling
+    # the training API still fails early with a useful dependency hint.
     _TRAINING_IMPORT_ERROR = exc
     wandb = None
     yaml = None
@@ -137,25 +135,22 @@ class EchoDiTTrainer(Trainer):
             print(f"Model saved to {flow_model_dir}")
 
 
-def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="Train EchoDiT with flow matching")
-    parser.add_argument(
-        "--config",
-        default=os.path.join(os.path.dirname(__file__), "configs/echodit_config.yaml"),
-        help="Path to the EchoDiT YAML training config",
-    )
-    return parser
+DEFAULT_TRAIN_CONFIG_PATH = os.path.join(
+    os.path.dirname(__file__),
+    "configs/echodit_config.yaml",
+)
 
 
-def main(argv: Sequence[str] | None = None):
-    """Main training function."""
-    args = build_parser().parse_args(argv)
+def train(
+    config_path: str | os.PathLike[str] = DEFAULT_TRAIN_CONFIG_PATH,
+) -> None:
+    """Train EchoDiT with the settings in a YAML configuration file."""
     if _TRAINING_IMPORT_ERROR is not None:
         raise RuntimeError(
             "Training dependencies are unavailable. Install the bounded training "
             "stack with `pip install 'vyvotts[train]'`."
         ) from _TRAINING_IMPORT_ERROR
-    with open(args.config, encoding="utf-8") as file:
+    with open(config_path, encoding="utf-8") as file:
         config = yaml.safe_load(file)
 
     tts_dataset_name = config["TTS_dataset"]
@@ -339,7 +334,3 @@ def main(argv: Sequence[str] | None = None):
     trainer.save_model(os.path.join(save_folder, "final"))
 
     print("Training complete!")
-
-
-if __name__ == "__main__":
-    main()

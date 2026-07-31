@@ -1,4 +1,4 @@
-"""Vyvo TTS public API with lazy imports for lightweight CLI startup."""
+"""Vyvo TTS public API with lazy imports for lightweight package startup."""
 
 from __future__ import annotations
 

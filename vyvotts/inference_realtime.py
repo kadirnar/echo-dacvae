@@ -2,16 +2,13 @@
 
 from __future__ import annotations
 
-import argparse
 import time
-from pathlib import Path
 
 import torch
 
 from vyvotts.caching import create_scm_context
 from vyvotts.checkpoint import DEFAULT_DACVAE_HF_ID, MAIN_MODEL_HF_ID
-from vyvotts.configuration import GenerationConfig, load_inference_settings
-from vyvotts.dacvae import DACVAE_BACKENDS
+from vyvotts.configuration import GenerationConfig
 from vyvotts.inference import AudioReference, FlowMatchingTTSInference
 from vyvotts.solvers.ode_solver import ODESolver
 
@@ -260,87 +257,3 @@ class RealtimeTTSInference(FlowMatchingTTSInference):
         if return_timing:
             return audio, timings
         return audio
-
-
-def build_parser() -> argparse.ArgumentParser:
-    """Build the meaningful low-step inference CLI."""
-    settings = load_inference_settings()
-    parser = argparse.ArgumentParser(description="Run low-step Vyvo Turbo inference")
-    parser.add_argument(
-        "--checkpoint",
-        default=MAIN_MODEL_HF_ID,
-        help=(
-            "Local EchoDiT checkpoint/snapshot or Hugging Face model ID "
-            f"(default: {MAIN_MODEL_HF_ID})"
-        ),
-    )
-    parser.add_argument("--text", required=True)
-    parser.add_argument("--output", type=Path, default=Path("realtime-output.wav"))
-    parser.add_argument("--device", default="cuda")
-    parser.add_argument(
-        "--profile",
-        choices=tuple(settings.profiles),
-        default="fast",
-        help="Meaningful generation profile (default: fast)",
-    )
-    parser.add_argument("--num-steps", type=int, help="Override the profile step count")
-    parser.add_argument(
-        "--solver",
-        choices=("euler", "heun", "rk4"),
-        help="Override the profile solver",
-    )
-    parser.add_argument("--duration", type=float)
-    parser.add_argument("--compile", action="store_true", dest="compile_model")
-    parser.add_argument(
-        "--cache-mode",
-        choices=("none", "fast", "ultra"),
-        default="none",
-    )
-    parser.add_argument("--dacvae-model", default=DEFAULT_DACVAE_HF_ID)
-    parser.add_argument("--dacvae-backend", choices=DACVAE_BACKENDS, default="bundled")
-    parser.add_argument("--reference-audio", type=Path)
-    parser.add_argument("--seed", type=int, default=1234)
-    parser.add_argument("--base-weights", action="store_true")
-    return parser
-
-
-def main() -> None:
-    args = build_parser().parse_args()
-    config = (
-        load_inference_settings()
-        .profile(args.profile)
-        .with_overrides(
-            num_steps=args.num_steps,
-            solver=args.solver,
-        )
-    )
-    tts = RealtimeTTSInference(
-        flow_model_path=args.checkpoint,
-        dacvae_model=args.dacvae_model,
-        dacvae_backend=args.dacvae_backend,
-        device=args.device,
-        compile_model=args.compile_model,
-        cache_mode=args.cache_mode,
-        prefer_ema=not args.base_weights,
-    )
-    torch.manual_seed(args.seed)
-    if tts.device.type == "cuda":
-        torch.cuda.manual_seed_all(args.seed)
-
-    audio, timings = tts.synthesize_fast(
-        args.text,
-        config=config,
-        duration=args.duration,
-        reference_audio=args.reference_audio,
-        return_timing=True,
-    )
-    args.output.parent.mkdir(parents=True, exist_ok=True)
-    tts.save_audio(audio, str(args.output))
-    print(f"Saved {len(audio) / tts.sample_rate:.2f}s audio to {args.output}")
-    print(f"Generation time: {timings['total']:.3f}s")
-    print(f"TTFT (first latent step, not streamable audio): {timings['ttft']:.3f}s")
-    print(f"TTFA (complete waveform): {timings['ttfa']:.3f}s")
-
-
-if __name__ == "__main__":
-    main()

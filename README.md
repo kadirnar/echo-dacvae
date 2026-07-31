@@ -1,14 +1,16 @@
+![Vyvo Turbo neural speech synthesis](docs/assets/vyvo-turbo-hero.png)
+
 # Vyvo Turbo
 
-Vyvo Turbo is an experimental text-to-speech toolkit built with EchoDiT,
-flow matching and DACVAE audio latents.
+Vyvo Turbo is an experimental Python library for text-to-speech generation with
+EchoDiT, flow matching, and DACVAE audio latents.
 
-> The repository does not include an EchoDiT checkpoint. The checkpoint and
-> model configuration must use matching dimensions.
+> The repository does not include an EchoDiT checkpoint. Model configuration
+> and checkpoint dimensions must match.
 
 ## Install
 
-Requirements: Python 3.10+ and PyTorch. Training requires an NVIDIA CUDA GPU.
+Requirements: Python 3.10+, PyTorch, and an NVIDIA CUDA GPU for training.
 
 ```bash
 git clone https://github.com/Vyvo-Labs/Vyvo-Turbo.git
@@ -19,114 +21,105 @@ pip install -e .
 Optional packages:
 
 ```bash
-pip install -e ".[train]"        # training and dataset tools
-pip install -e ".[fast-dacvae]" # optional CUDA DACVAE backend
+pip install -e ".[train]"        # dataset and training tools
+pip install -e ".[fast-dacvae]" # accelerated DACVAE backend
 ```
 
-## Quick start
+Vyvo Turbo is used through its Python API and does not install CLI commands.
 
-Download the published checkpoint:
+## Generate speech
 
-```bash
-vyvo-download --local-dir checkpoints/Vyvo--echo-ft
+```python
+from vyvotts import FlowMatchingTTSInference
+
+tts = FlowMatchingTTSInference(
+    device="cuda",
+    dacvae_backend="auto",
+)
+config = tts.generation_profile("quality")
+audio = tts.synthesize_with_config(
+    "The quick brown fox jumps over the lazy dog.",
+    config,
+)
+tts.save_audio(audio, "output.wav")
 ```
 
-Private Hugging Face repositories require `HF_TOKEN` or `hf auth login`.
+The default checkpoint is `Vyvo/echo-ft`. Private Hugging Face repositories
+require `HF_TOKEN` or `hf auth login`.
 
-Generate speech:
+Available profiles:
 
-```bash
-vyvo-infer \
-  --checkpoint checkpoints/Vyvo--echo-ft \
-  --profile quality \
-  --text "The quick brown fox jumps over the lazy dog." \
-  --output output.wav
-```
-
-`--checkpoint` also accepts a checkpoint file or Hugging Face model ID.
-Generation profiles are:
-
-- `quality`: Heun, 50 steps
-- `balanced`: Euler, 32 steps
-- `fast`: Euler, 16 steps
-
-Validate generated audio with an independent ASR and signal-quality check:
-
-```bash
-vyvo-evaluate \
-  --audio output.wav \
-  --text "The quick brown fox jumps over the lazy dog."
-```
-
-Run a repeatable performance benchmark:
-
-```bash
-vyvo-benchmark \
-  --checkpoint checkpoints/Vyvo--echo-ft \
-  --profile fast \
-  --runs 10 \
-  --output benchmark_results.json
-```
-
-The validated RTX 4090 fast-profile run generated 3.52 seconds of audio in
-about 2.05 seconds median TTFA with 0% WER.
+| Profile | Solver | Steps |
+| --- | --- | ---: |
+| `quality` | Heun | 50 |
+| `balanced` | Euler | 32 |
+| `fast` | Euler | 16 |
 
 ## Voice cloning
 
 Voice cloning requires a speaker-conditioned checkpoint:
 
-```bash
-vyvo-infer \
-  --checkpoint path/to/speaker-conditioned-checkpoint \
-  --reference-audio reference.wav \
-  --text "This will use the reference speaker." \
-  --output cloned.wav
+```python
+from vyvotts import FlowMatchingTTSInference
+
+tts = FlowMatchingTTSInference(
+    flow_model_path="path/to/speaker-conditioned-checkpoint",
+    device="cuda",
+)
+audio = tts.synthesize_with_config(
+    "This will use the reference speaker.",
+    tts.generation_profile("quality"),
+    reference_audio="reference.wav",
+)
+tts.save_audio(audio, "cloned.wav")
 ```
 
-The published `Vyvo/echo-ft` model is fixed-voice and does not support voice
-cloning. Reference audio is limited to 30 seconds.
+The published `Vyvo/echo-ft` checkpoint is fixed-voice and cannot clone voices.
+Reference audio is limited to 30 seconds.
 
 ## DACVAE backends
 
-- `bundled`: built-in implementation and the default
-- `fast`: optional `fast-dacvae` implementation
-- `auto`: uses `fast` when installed, otherwise `bundled`
+- `bundled`: built-in implementation and default
+- `fast`: optional [fast-dacvae](https://github.com/kadirnar/fast-dacvae) implementation
+- `auto`: uses `fast` when available, otherwise `bundled`
 
-Add `--dacvae-backend fast` to inference or data-preparation commands to use
-the optional backend.
+Select a backend when creating the inference or dataset-preparation object:
 
-The fast loader uses checkpoint metadata and strict weight validation. The
-official DACVAE model uses 48 kHz audio, hop length 1920 and 128-channel
-latents. Vyvo Turbo uses compatible eager encode/decode calls and does not use
-the fixed-shape upstream `optimize_dacvae()` path for variable-length TTS.
+```python
+tts = FlowMatchingTTSInference(dacvae_backend="fast", device="cuda")
+```
+
+The fast loader builds the architecture from checkpoint metadata and validates
+weights strictly. The official model uses 48 kHz audio, hop length 1920, and
+128-channel latents. The fixed-shape `optimize_dacvae()` path is not used because
+TTS decoding has variable lengths.
 
 ## Data and training
 
 Prepare a Hugging Face dataset containing `audio` and `text` columns:
 
-```bash
-vyvo-prepare \
-  --source hf \
-  --dataset owner/dataset \
-  --output data/prepared
+```python
+from vyvotts.dataset.prepare_dataset import prepare_from_hf_dataset
+
+prepare_from_hf_dataset(
+    dataset_name="owner/dataset",
+    output_dir="data/prepared",
+    dacvae_backend="auto",
+)
 ```
 
-For voice-cloning data, add `--speaker-id-column speaker_id`. Each retained
-speaker must have at least two usable utterances.
+For voice-cloning data, pass `speaker_id_column="speaker_id"`. Each retained
+speaker needs at least two usable utterances.
 
-Update `vyvotts/configs/echodit_config.yaml`, then train:
+Training and fine-tuning use YAML configuration files:
 
-```bash
-vyvo-train
+```python
+from vyvotts.finetune import finetune
+from vyvotts.train import train
+
+train("vyvotts/configs/echodit_config.yaml")
+finetune("vyvotts/configs/finetune_config.yaml")
 ```
-
-Fine-tuning uses `vyvotts/configs/finetune_config.yaml`:
-
-```bash
-vyvo-finetune
-```
-
-Run any command with `--help` for its complete options.
 
 ## Tests
 
@@ -136,9 +129,9 @@ python -m unittest discover -s tests -v
 
 ## Notes
 
-- The model is non-streaming; TTFA is the time until the full waveform exists.
-- `torch.compile` is experimental; eager FP32/TF32 is the validated path.
-- `fast-dacvae` is optional and intended for Linux/NVIDIA CUDA environments.
+- Generation is non-streaming; TTFA is measured when the full waveform exists.
+- `torch.compile` is experimental. Eager FP32/TF32 is the validated path.
+- `fast-dacvae` targets Linux systems with NVIDIA CUDA.
 
 ## License
 

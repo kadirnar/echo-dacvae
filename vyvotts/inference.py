@@ -1,4 +1,3 @@
-import argparse
 import math
 import time
 from pathlib import Path
@@ -14,7 +13,7 @@ from vyvotts.checkpoint import (
     FlowCheckpoint,
 )
 from vyvotts.configuration import GenerationConfig, load_inference_settings
-from vyvotts.dacvae import DACVAE_BACKENDS, load_dacvae
+from vyvotts.dacvae import load_dacvae
 from vyvotts.models.flow_matching import create_flow_matching_echodit
 from vyvotts.solvers.ode_solver import ODESolver
 from vyvotts.tokenization import TOTAL_VOCAB_SIZE, encode_tts_text
@@ -577,88 +576,3 @@ class FlowMatchingTTSInference:
             speaker_latent=speaker_latent,
         )
         self.save_audio(audio, output_path)
-
-
-def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="Synthesize speech with Vyvo Turbo")
-    parser.add_argument(
-        "--checkpoint",
-        default=MAIN_MODEL_HF_ID,
-        help=(
-            "Local EchoDiT checkpoint/snapshot or Hugging Face model ID "
-            f"(default: {MAIN_MODEL_HF_ID})"
-        ),
-    )
-    parser.add_argument("--text", required=True, help="Text to synthesize")
-    parser.add_argument("--output", type=Path, default=Path("output.wav"))
-    parser.add_argument("--device", default="cuda")
-    parser.add_argument(
-        "--dacvae-model",
-        default=DEFAULT_DACVAE_HF_ID,
-        help="DACVAE checkpoint path or Hugging Face repository ID",
-    )
-    parser.add_argument(
-        "--dacvae-backend",
-        choices=DACVAE_BACKENDS,
-        default="bundled",
-    )
-    parser.add_argument(
-        "--profile",
-        choices=tuple(load_inference_settings().profiles),
-        default="quality",
-        help="Generation profile from configs/inference.toml (default: quality)",
-    )
-    parser.add_argument("--num-steps", type=int, help="Override the profile step count")
-    parser.add_argument(
-        "--solver",
-        choices=("euler", "heun", "rk4"),
-        help="Override the profile ODE solver",
-    )
-    parser.add_argument("--duration", type=float)
-    parser.add_argument(
-        "--reference-audio",
-        type=Path,
-        help="Reference WAV for a speaker-conditioned checkpoint",
-    )
-    parser.add_argument("--seed", type=int, default=1234)
-    parser.add_argument(
-        "--base-weights",
-        action="store_true",
-        help="Use the full base checkpoint instead of preferring the EMA overlay",
-    )
-    return parser
-
-
-def main() -> None:
-    args = build_parser().parse_args()
-    inference = FlowMatchingTTSInference(
-        flow_model_path=args.checkpoint,
-        dacvae_model=args.dacvae_model,
-        dacvae_backend=args.dacvae_backend,
-        device=args.device,
-        prefer_ema=not args.base_weights,
-    )
-    config = inference.generation_profile(args.profile).with_overrides(
-        num_steps=args.num_steps,
-        solver=args.solver,
-    )
-    torch.manual_seed(args.seed)
-    if inference.device.type == "cuda":
-        torch.cuda.manual_seed_all(args.seed)
-
-    args.output.parent.mkdir(parents=True, exist_ok=True)
-    audio = inference.synthesize_with_config(
-        args.text,
-        config,
-        duration=args.duration,
-        reference_audio=args.reference_audio,
-    )
-    inference.save_audio(audio, str(args.output))
-    print(
-        f"Generated {audio.numel() / inference.sample_rate:.2f}s with "
-        f"profile={args.profile}, solver={config.solver}, steps={config.num_steps}."
-    )
-
-
-if __name__ == "__main__":
-    main()

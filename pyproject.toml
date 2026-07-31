@@ -60,17 +60,6 @@ dev = [
     "ruff",
 ]
 
-[project.scripts]
-vyvo-benchmark = "vyvotts.benchmark:main"
-vyvo-benchmark-solvers = "vyvotts.benchmark_solvers:main"
-vyvo-download = "vyvotts.cli.download:main"
-vyvo-evaluate = "vyvotts.cli.evaluate:main"
-vyvo-finetune = "vyvotts.finetune:main"
-vyvo-infer = "vyvotts.inference:main"
-vyvo-infer-realtime = "vyvotts.inference_realtime:main"
-vyvo-prepare = "vyvotts.dataset.prepare_dataset:main"
-vyvo-train = "vyvotts.train:main"
-
 [tool.setuptools]
 include-package-data = true
 
