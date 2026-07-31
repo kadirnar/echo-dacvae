@@ -93,21 +93,7 @@ TTFT is the first completed ODE step. TTFA is the complete waveform on CPU;
 generation is not streaming. The fastest path generates 10 seconds of audio in
 0.253 seconds, or 39.47x faster than real time.
 
-### Sampler comparison
-
-Each sampler uses the same 16 neural function evaluations (NFE). WER is an
-intelligibility check, not a perceptual quality score.
-
-| Sampler | Steps / NFE | TTFT | TTFA | RTF | WER |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| Euler | 16 / 16 | **28.02 / 28.13 ms** | **253.35 / 253.50 ms** | **0.0253** | 25.0% |
-| Midpoint | 8 / 16 | 38.65 / 38.90 ms | 254.94 / 255.41 ms | 0.0255 | 25.0% |
-| Heun | 8 / 16 | 37.78 / 38.67 ms | 253.43 / 254.91 ms | 0.0253 | 25.0% |
-| RK4 | 4 / 16 | 57.00 / 58.10 ms | 255.21 / 256.37 ms | 0.0255 | 25.0% |
-
-Euler provides the best measured latency with the same WER.
-
-## DACVAE and voice cloning
+## DACVAE backends
 
 | Backend | Behavior |
 | --- | --- |
@@ -115,24 +101,9 @@ Euler provides the best measured latency with the same WER.
 | `fast` | Optional CUDA-accelerated decoder |
 | `auto` | Uses `fast` when installed, otherwise `bundled` |
 
-Voice cloning requires a speaker-conditioned checkpoint. The published
-`Vyvo/echo-ft` checkpoint is fixed-voice and cannot clone voices.
-
-```python
-from vyvotts import FlowMatchingTTSInference
-
-tts = FlowMatchingTTSInference(
-    flow_model_path="path/to/speaker-checkpoint",
-    device="cuda",
-)
-audio = tts.synthesize_with_config(
-    "Use the reference speaker.",
-    tts.generation_profile("quality"),
-    reference_audio="reference.wav",
-)
-```
-
-Reference audio is limited to 30 seconds.
+Voice cloning needs a speaker-conditioned checkpoint and a `reference_audio`
+argument. The default `Vyvo/echo-ft` checkpoint cannot clone voices; references
+are limited to 30 seconds.
 
 ## Training and development
 
