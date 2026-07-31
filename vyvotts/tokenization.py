@@ -65,8 +65,13 @@ def encode_tts_text(
     tokenizer: TokenEncoder,
     *,
     parse_emotion_tags: bool = True,
+    vocab_size: int | None = None,
 ) -> list[int]:
-    """Encode text and wrap it in the token sequence expected by EchoDiT."""
+    """Encode text and wrap it in the token sequence expected by EchoDiT.
+
+    Emotion tags are encoded as ordinary text when the loaded checkpoint does
+    not contain their optional embedding rows.
+    """
     if not isinstance(text, str):
         raise TypeError(f"text must be a string, received {type(text).__name__}")
 
@@ -76,20 +81,28 @@ def encode_tts_text(
             if not part:
                 continue
             emotion_token = EMOTION_TAGS.get(part)
-            if emotion_token is not None:
+            if emotion_token is not None and (vocab_size is None or emotion_token < vocab_size):
                 text_tokens.append(emotion_token)
             else:
                 text_tokens.extend(tokenizer.encode(part))
     else:
         text_tokens = tokenizer.encode(text)
 
-    return [
+    encoded = [
         START_OF_HUMAN,
         *text_tokens,
         END_OF_HUMAN,
         START_OF_AI,
         START_OF_SPEECH,
     ]
+    if vocab_size is not None:
+        invalid_ids = [token_id for token_id in encoded if not 0 <= token_id < vocab_size]
+        if invalid_ids:
+            raise ValueError(
+                f"Token IDs {sorted(set(invalid_ids))} exceed the checkpoint vocabulary "
+                f"of {vocab_size} entries."
+            )
+    return encoded
 
 
 __all__ = [

@@ -137,6 +137,7 @@ class FlowMatchingLoss(nn.Module):
         conditioning_mask: torch.Tensor | None = None,  # [B, L]
         latent_mask: torch.Tensor | None = None,  # [B, T]
         speaker_latent: torch.Tensor | None = None,  # [B, D, T_speaker]
+        speaker_mask: torch.Tensor | None = None,  # [B, T_speaker] or [B, L_speaker]
     ) -> torch.Tensor:
         """
         Compute flow matching loss.
@@ -148,6 +149,7 @@ class FlowMatchingLoss(nn.Module):
             conditioning_mask: Mask for text [B, L]
             latent_mask: Mask for latents [B, T]
             speaker_latent: Speaker reference latents [B, D, T_speaker] (optional)
+            speaker_mask: Valid speaker frames or patches (optional)
 
         Returns:
             Loss scalar
@@ -193,6 +195,7 @@ class FlowMatchingLoss(nn.Module):
             timesteps=t,
             attention_mask=conditioning_mask,
             speaker_latent=speaker_latent,
+            speaker_mask=speaker_mask,
             use_cfg_dropout=True,
         )
 

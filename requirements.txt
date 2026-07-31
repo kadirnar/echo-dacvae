@@ -1,8 +1,9 @@
 torch
-transformers
+tomli>=2.0; python_version < '3.11'
+transformers>=4.49,<5
 datasets==3.4.1
 wandb
-accelerate
+accelerate>=1.3,<2
 liger_kernel
 tiktoken
 einops

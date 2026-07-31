@@ -31,7 +31,7 @@ warnings.filterwarnings("ignore", category=FutureWarning)
 # Configuration - Modify these parameters as needed
 # =============================================================================
 DATASET_NAME = "username/dataset-name"  # HuggingFace dataset name
-OUTPUT_DIR = "/scratch/huggingface/dataset-dacvae_tokenized"
+OUTPUT_DIR = "./data/dataset-dacvae-tokenized"
 SPLIT = "train"
 DACVAE_MODEL = "facebook/dacvae-watermarked"
 DACVAE_BACKEND = "bundled"

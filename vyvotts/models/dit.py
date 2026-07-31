@@ -546,22 +546,45 @@ class SpeakerEncoder(nn.Module):
 
         self.head_dim = model_size // num_heads
 
-    def forward(self, latent: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self,
+        latent: torch.Tensor,
+        mask: torch.Tensor | None = None,
+    ) -> torch.Tensor:
         # Reshape to patches: [B, D, T] -> [B, T//patch_size, D*patch_size]
         # Input: [B, D, T], patch along time dimension
-        x = latent.reshape(
-            *latent.shape[:-2],
-            latent.shape[-1] // self.patch_size,  # T // patch_size = num_patches
-            latent.shape[-2] * self.patch_size,  # D * patch_size = patch_dim
+        if latent.ndim != 3:
+            raise ValueError("Speaker latent must have shape [batch, channels, frames].")
+        if latent.shape[-1] % self.patch_size:
+            raise ValueError(
+                f"Speaker latent has {latent.shape[-1]} frames; expected a multiple "
+                f"of patch size {self.patch_size}."
+            )
+        x = (
+            latent.unfold(-1, self.patch_size, self.patch_size)
+            .permute(0, 2, 1, 3)
+            .reshape(
+                latent.shape[0],
+                latent.shape[-1] // self.patch_size,
+                latent.shape[-2] * self.patch_size,
+            )
         )
 
         x = self.in_proj(x)
         x = x / 6.0  # Activation scaling (from paper)
 
+        if mask is not None:
+            expected_shape = (latent.shape[0], x.shape[1])
+            if tuple(mask.shape) != expected_shape:
+                raise ValueError(
+                    f"Speaker mask must have shape {expected_shape}; got {tuple(mask.shape)}."
+                )
+            mask = mask.to(device=x.device, dtype=torch.bool)
+
         freqs_cis = precompute_freqs_cis(self.head_dim, x.shape[1]).to(x.device)
 
         for block in self.blocks:
-            x = block(x, None, freqs_cis)
+            x = block(x, mask, freqs_cis)
 
         return x
 
@@ -589,7 +612,7 @@ class EchoDiT(nn.Module):
         text_num_heads: int = 12,
         text_intermediate_size: int = 3072,
         #
-        speaker_patch_size: int = 8,
+        speaker_patch_size: int = 4,
         speaker_model_size: int = 512,
         speaker_num_layers: int = 4,
         speaker_num_heads: int = 8,
@@ -757,9 +780,10 @@ class EchoDiT(nn.Module):
     def get_kv_cache_speaker(
         self,
         speaker_latent: torch.Tensor,
+        speaker_mask: torch.Tensor | None = None,
     ) -> list[tuple[torch.Tensor, torch.Tensor]]:
         """Precompute speaker KV cache."""
-        speaker_state = self.speaker_encoder(speaker_latent)
+        speaker_state = self.speaker_encoder(speaker_latent, speaker_mask)
         speaker_state = self.speaker_norm(speaker_state)
         return [block.attention.get_kv_cache_speaker(speaker_state) for block in self.blocks]
 

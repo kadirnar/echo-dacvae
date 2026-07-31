@@ -2,7 +2,10 @@ from typing import Any
 
 import numpy as np
 import torch
+import torch.nn.functional as F
 from torch.nn.utils.rnn import pad_sequence
+
+from vyvotts.tokenization import PAD_TOKEN
 
 
 class FlowMatchingDataCollator:
@@ -17,15 +20,20 @@ class FlowMatchingDataCollator:
     Args:
         pad_token: Token ID for padding
         latent_pad_value: Value for padding latents (default: 0.0)
+        speaker_patch_size: Number of adjacent speaker frames per encoder patch
     """
 
     def __init__(
         self,
-        pad_token: int = 151676,
+        pad_token: int = PAD_TOKEN,
         latent_pad_value: float = 0.0,
+        speaker_patch_size: int = 4,
     ):
+        if speaker_patch_size <= 0:
+            raise ValueError("speaker_patch_size must be greater than zero")
         self.pad_token = pad_token
         self.latent_pad_value = latent_pad_value
+        self.speaker_patch_size = speaker_patch_size
 
     def __call__(self, features: list[dict[str, Any]]) -> dict[str, torch.Tensor]:
         """
@@ -154,12 +162,27 @@ class FlowMatchingDataCollator:
 
         if all(samples_with_speaker):
             speaker_latents_list = []
+            speaker_frame_lengths = []
             for s in samples:
                 speaker_latent = s["speaker_latents"]
                 if isinstance(speaker_latent, np.ndarray):
                     speaker_latent = torch.from_numpy(speaker_latent).float()
                 elif not isinstance(speaker_latent, torch.Tensor):
                     speaker_latent = torch.tensor(speaker_latent, dtype=torch.float32)
+                if speaker_latent.ndim != 2:
+                    raise ValueError("speaker_latents must have shape [channels, frames]")
+                if speaker_latent.shape[1] == 0:
+                    raise ValueError("speaker_latents must contain at least one frame")
+                if not torch.isfinite(speaker_latent).all():
+                    raise ValueError("speaker_latents must contain only finite values")
+                speaker_frame_lengths.append(speaker_latent.shape[1])
+                remainder = speaker_latent.shape[1] % self.speaker_patch_size
+                if remainder:
+                    speaker_latent = F.pad(
+                        speaker_latent,
+                        (0, self.speaker_patch_size - remainder),
+                        value=self.latent_pad_value,
+                    )
                 speaker_latents_list.append(speaker_latent)  # [D, T_speaker]
 
             # Pad speaker latents along time dimension
@@ -171,11 +194,14 @@ class FlowMatchingDataCollator:
             )  # [B, T_max_speaker, D]
             speaker_padded = speaker_padded.transpose(1, 2)  # [B, D, T_max_speaker]
 
-            # Create speaker mask
-            max_speaker_len = speaker_padded.shape[2]
-            speaker_mask = torch.zeros(batch_size, max_speaker_len, dtype=torch.bool)
-            for i, speaker_latent in enumerate(speaker_latents_list):
-                speaker_mask[i, : speaker_latent.shape[1]] = True
+            # Create the patch-level mask consumed by the speaker encoder.
+            max_speaker_patches = speaker_padded.shape[2] // self.speaker_patch_size
+            speaker_mask = torch.zeros(batch_size, max_speaker_patches, dtype=torch.bool)
+            for i, frame_length in enumerate(speaker_frame_lengths):
+                valid_patches = (frame_length + self.speaker_patch_size - 1) // (
+                    self.speaker_patch_size
+                )
+                speaker_mask[i, :valid_patches] = True
 
             result["speaker_latents"] = speaker_padded
             result["speaker_mask"] = speaker_mask
@@ -183,17 +209,24 @@ class FlowMatchingDataCollator:
         return result
 
 
-def create_data_collator(pad_token: int = 151676) -> FlowMatchingDataCollator:
+def create_data_collator(
+    pad_token: int = PAD_TOKEN,
+    speaker_patch_size: int = 4,
+) -> FlowMatchingDataCollator:
     """
     Factory function to create data collator.
 
     Args:
         pad_token: Padding token ID
+        speaker_patch_size: Number of adjacent speaker frames per encoder patch
 
     Returns:
         FlowMatchingDataCollator instance
     """
-    return FlowMatchingDataCollator(pad_token=pad_token)
+    return FlowMatchingDataCollator(
+        pad_token=pad_token,
+        speaker_patch_size=speaker_patch_size,
+    )
 
 
 class SimpleTextCollator:
@@ -204,8 +237,13 @@ class SimpleTextCollator:
         pad_token: Padding token ID
     """
 
-    def __init__(self, pad_token: int = 151676):
+    def __init__(
+        self,
+        pad_token: int = PAD_TOKEN,
+        speaker_patch_size: int = 4,
+    ):
         self.pad_token = pad_token
+        self.speaker_patch_size = speaker_patch_size
 
     def __call__(self, features: list[dict[str, Any]]) -> dict[str, torch.Tensor]:
         """Collate text features."""
@@ -231,10 +269,13 @@ class SimpleTTSCollator:
         pad_token: Padding token ID
     """
 
-    def __init__(self, pad_token: int = 151676):
+    def __init__(self, pad_token: int = PAD_TOKEN):
         self.pad_token = pad_token
 
     def __call__(self, features: list[dict[str, Any]]) -> dict[str, torch.Tensor]:
         """Collate TTS features."""
-        collator = FlowMatchingDataCollator(pad_token=self.pad_token)
+        collator = FlowMatchingDataCollator(
+            pad_token=self.pad_token,
+            speaker_patch_size=self.speaker_patch_size,
+        )
         return collator._collate_tts(features)

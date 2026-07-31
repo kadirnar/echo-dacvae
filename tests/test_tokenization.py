@@ -49,6 +49,20 @@ class TokenizationTest(unittest.TestCase):
         self.assertIn(tokenization.EMOTION_TAGS["<laugh>"], encoded)
         self.assertNotIn(ord("<"), encoded)
 
+    def test_unsupported_emotion_tag_is_encoded_as_literal_text(self):
+        encoded = tokenization.encode_tts_text(
+            "Hello <laugh>",
+            self.tokenizer,
+            vocab_size=100287,
+        )
+
+        self.assertNotIn(tokenization.EMOTION_TAGS["<laugh>"], encoded)
+        self.assertIn(ord("<"), encoded)
+
+    def test_tokens_are_validated_against_checkpoint_vocabulary(self):
+        with self.assertRaisesRegex(ValueError, "exceed the checkpoint vocabulary"):
+            tokenization.encode_tts_text("Hi", self.tokenizer, vocab_size=100)
+
     def test_vocab_size_includes_every_emotion_tag(self):
         self.assertEqual(
             tokenization.TOTAL_VOCAB_SIZE,

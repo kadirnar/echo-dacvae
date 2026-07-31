@@ -30,7 +30,7 @@ speaker_model_size: 512    # Speaker encoder hidden size
 speaker_num_layers: 4      # Speaker encoder depth
 speaker_num_heads: 8       # Speaker encoder attention heads
 speaker_intermediate_size: 2048  # Speaker encoder MLP size
-use_speaker_conditioning: true  # Enable speaker conditioning (EchoTTS style)
+use_speaker_conditioning: false  # Enable only with a validated speaker_latents dataset
 
 # Conditioning
 timestep_embed_size: 256   # Timestep embedding dimension
@@ -88,7 +88,7 @@ eval_steps: 1000
 
 # Layer Freezing Configuration (for pretraining)
 freeze_text_encoder: false     # Set to true to freeze text encoder (default: false = train text encoder)
-freeze_speaker_encoder: true   # Set to false to train speaker encoder (default: true = frozen)
+freeze_speaker_encoder: false  # A from-scratch speaker encoder must remain trainable
 freeze_first_n_layers: 0       # Number of first DiT layers to freeze (default: 0 = none frozen)
 
 # Dataset Mixing
@@ -98,8 +98,8 @@ final_ratio: 1        # End with 1:1 ratio (no curriculum)
 
 # Datasets
 text_QA_dataset: ""
-TTS_dataset: ""
-TTS_dataset_local: "/scratch/huggingface/emilia-yodas-dacvae_tokenized_merged"  # Set to null to use HuggingFace
+TTS_dataset: "owner/dataset"
+TTS_dataset_local: "./data/prepared"  # Set to null to use the Hugging Face dataset above
 
 # ============================================================================
 # Special Tokens (tiktoken cl100k_base based)

@@ -1,244 +1,135 @@
+"""Low-step inference built on the shared Vyvo TTS runtime."""
+
+from __future__ import annotations
+
 import argparse
-import os
 import time
 from pathlib import Path
 
-import tiktoken
 import torch
-import torchaudio
 
 from vyvotts.caching import create_scm_context
-from vyvotts.dacvae import DACVAE_BACKENDS, load_dacvae
-from vyvotts.models.flow_matching import create_flow_matching_echodit
+from vyvotts.checkpoint import DEFAULT_DACVAE_HF_ID, MAIN_MODEL_HF_ID
+from vyvotts.configuration import GenerationConfig, load_inference_settings
+from vyvotts.dacvae import DACVAE_BACKENDS
+from vyvotts.inference import AudioReference, FlowMatchingTTSInference
 from vyvotts.solvers.ode_solver import ODESolver
-from vyvotts.tokenization import TOTAL_VOCAB_SIZE, encode_tts_text
 
 
-class RealtimeTTSInference:
-    """
-    Real-time optimized inference pipeline for EchoDiT Flow Matching TTS.
-    Includes torch.compile support and warmup mechanism.
-    """
+class RealtimeTTSInference(FlowMatchingTTSInference):
+    """Shared TTS runtime with low-step profiles and synchronized latency data."""
 
     def __init__(
         self,
-        flow_model_path: str,
-        dacvae_model: str = "facebook/dacvae-watermarked",
+        flow_model_path: str = MAIN_MODEL_HF_ID,
+        dacvae_model: str = DEFAULT_DACVAE_HF_ID,
         dacvae_backend: str = "bundled",
         device: str = "cuda",
-        compile_model: bool = True,
+        compile_model: bool = False,
         compile_mode: str = "reduce-overhead",
         latent_size: int = 128,
         model_size: int = 1024,
         num_layers: int = 24,
         num_heads: int = 16,
         intermediate_size: int = 4096,
-        text_vocab_size: int = TOTAL_VOCAB_SIZE,
+        text_vocab_size: int | None = None,
         text_num_layers: int = 6,
-        speaker_patch_size: int = 4,
+        speaker_patch_size: int | None = None,
         speaker_model_size: int = 512,
         speaker_num_layers: int = 4,
         speaker_num_heads: int = 8,
         speaker_intermediate_size: int = 2048,
-        use_speaker_conditioning: bool = True,
+        use_speaker_conditioning: bool | None = None,
         cache_mode: str = "none",
+        prefer_ema: bool = True,
+        max_reference_seconds: float = 30.0,
     ):
-        self.device = torch.device(device if torch.cuda.is_available() else "cpu")
-        if self.device.type == "cuda":
-            torch.backends.cudnn.benchmark = True
-            torch.backends.cuda.matmul.allow_tf32 = True
-            torch.backends.cudnn.allow_tf32 = True
-
-        self.compile_model = compile_model
-        self.cache_mode = cache_mode
-        self.latent_size = latent_size
-
-        print("Loading standalone tokenizer: tiktoken cl100k_base")
-        self.tokenizer = tiktoken.get_encoding("cl100k_base")
-
-        print("\nCreating EchoDiT model for real-time inference...")
-        self.flow_model = create_flow_matching_echodit(
+        super().__init__(
+            flow_model_path=flow_model_path,
+            dacvae_model=dacvae_model,
+            dacvae_backend=dacvae_backend,
+            device=device,
             latent_size=latent_size,
             model_size=model_size,
             num_layers=num_layers,
             num_heads=num_heads,
             intermediate_size=intermediate_size,
             text_vocab_size=text_vocab_size,
-            text_model_size=768,
             text_num_layers=text_num_layers,
-            text_num_heads=12,
-            text_intermediate_size=3072,
             speaker_patch_size=speaker_patch_size,
             speaker_model_size=speaker_model_size,
             speaker_num_layers=speaker_num_layers,
             speaker_num_heads=speaker_num_heads,
             speaker_intermediate_size=speaker_intermediate_size,
-            cfg_dropout=0.1,
             use_speaker_conditioning=use_speaker_conditioning,
+            prefer_ema=prefer_ema,
+            max_reference_seconds=max_reference_seconds,
         )
+        self.compile_model = compile_model
+        self.cache_mode = cache_mode
 
-        print(f"\nLoading EchoDiT checkpoint: {flow_model_path}")
-        if not os.path.exists(flow_model_path):
-            raise FileNotFoundError(f"Checkpoint not found: {flow_model_path}")
+        if self.device.type == "cuda":
+            torch.backends.cudnn.benchmark = True
+            torch.backends.cuda.matmul.allow_tf32 = True
+            torch.backends.cudnn.allow_tf32 = True
 
-        if "_ema" in flow_model_path or "ema_model" in flow_model_path:
-            print("Detected EMA checkpoint (partial weights)")
-            base_model_path = flow_model_path.replace("_ema", "").replace(
-                "ema_model", "pytorch_model"
-            )
-            if os.path.exists(base_model_path):
-                print(f"Loading base model first: {base_model_path}")
-                base_state_dict = torch.load(
-                    base_model_path,
-                    map_location="cpu",
-                    weights_only=True,
-                )
-                self.flow_model.load_state_dict(base_state_dict)
-                print(f"Applying EMA weights: {flow_model_path}")
-                ema_state_dict = torch.load(
-                    flow_model_path,
-                    map_location="cpu",
-                    weights_only=True,
-                )
-                self.flow_model.load_state_dict(ema_state_dict, strict=False)
-            else:
-                state_dict = torch.load(
-                    flow_model_path,
-                    map_location="cpu",
-                    weights_only=True,
-                )
-                self.flow_model.load_state_dict(state_dict, strict=False)
-        else:
-            state_dict = torch.load(
-                flow_model_path,
-                map_location="cpu",
-                weights_only=True,
-            )
-            self.flow_model.load_state_dict(state_dict)
+        if compile_model:
+            self._enable_compilation(compile_mode)
 
-        self.flow_model.to(self.device)
-        self.flow_model.eval()
-
-        self.dacvae = load_dacvae(
-            dacvae_model,
-            backend=dacvae_backend,
-            device=self.device,
-            freeze=True,
-            expected_latent_size=latent_size,
-        )
-
-        for param in self.flow_model.parameters():
-            param.requires_grad = False
-        # Set audio properties before compile (needed for warmup)
-        self.sample_rate = self.dacvae.sample_rate
-        self.hop_length = self.dacvae.hop_length
-        self.frame_rate = self.sample_rate / self.hop_length
-
-        self._decode = self.dacvae.decode
-        if self.compile_model:
-            print(f"\nCompiling models with torch.compile (mode={compile_mode})...")
-            print("Note: This may take a minute or two for the initial compilation...")
-
+    def _enable_compilation(self, compile_mode: str) -> None:
+        """Enable the optional experimental TorchInductor path."""
+        print(f"\nCompiling models with torch.compile (mode={compile_mode})...")
+        original_model = self.flow_model
+        original_decode = self._decode
+        try:
             self.flow_model = torch.compile(self.flow_model, mode=compile_mode)
             self._decode = torch.compile(self._decode, mode=compile_mode)
-
-            # Warmup: trigger compilation with dummy inference
-            self._warmup()
-            print("Model compilation and warmup complete.")
-        print(f"\nReal-time TTS ready on {self.device}")
-        print(f"  Sample rate: {self.sample_rate} Hz")
-        print(f"  Frame rate: {self.frame_rate:.1f} frames/sec")
-
-    def _warmup(self):
-        """Run one inference pass to initialize compiled kernels."""
-        print("Running warmup to trigger compilation kernels...")
-        dummy_text = "Hello world"
-        try:
-            with torch.no_grad():
-                # Disable caching during warmup to ensure full compilation
-                self.synthesize_fast(dummy_text, num_steps=50, solver="euler", cache_mode="none")
-        except Exception as e:
-            print(f"Warmup failed (non-critical): {e}")
-
-    def _prepare_conditioning(self, text: str) -> torch.Tensor:
-        """Prepare conditioning tensor from text."""
-        conditioning_ids = encode_tts_text(text, self.tokenizer)
-        return torch.tensor([conditioning_ids], dtype=torch.long, device=self.device)
+            config = self.generation_profile("fast")
+            self.synthesize_fast(
+                "Compilation warmup.",
+                config=config,
+                duration=1.5,
+                return_timing=False,
+            )
+        except Exception as exc:
+            self.flow_model = original_model
+            self._decode = original_decode
+            self.compile_model = False
+            raise RuntimeError(
+                "torch.compile could not compile this model/codec combination. "
+                "Run without compile_model; eager FP32/TF32 is the supported path."
+            ) from exc
 
     @torch.no_grad()
     def synthesize_fast(
         self,
         text: str,
-        num_steps: int = 16,
-        solver: str = "euler",
-        cfg_scale: float = 1.5,
-        cfg_mode: str = "independent",
-        cfg_scale_text: float | None = 2.0,
-        cfg_scale_speaker: float | None = 1.5,
-        cfg_min_t: float = 0.2,
-        cfg_max_t: float = 0.9,
-        initial_noise_scale: float = 0.9,
-        target_latent_std: float | None = 0.74,
+        *,
+        config: GenerationConfig | None = None,
+        num_steps: int | None = None,
+        solver: str | None = None,
+        cfg_scale: float | None = None,
+        cfg_mode: str | None = None,
+        cfg_scale_text: float | None = None,
+        cfg_scale_speaker: float | None = None,
+        cfg_min_t: float | None = None,
+        cfg_max_t: float | None = None,
+        initial_noise_scale: float | None = None,
+        target_latent_std: float | None = None,
+        temporal_rescale_k: float | None = None,
+        temporal_rescale_sigma: float | None = None,
         duration: float | None = None,
         return_timing: bool = False,
-        # SCM caching options (uses cache_dit.steps_mask)
-        cache_mode: str | None = None,  # Override instance cache_mode
-        predictor_order: int = 1,  # TaylorSeer order (0=reuse, 1=linear)
-    ) -> torch.Tensor:
-        """Fast synthesis optimized for real-time use.
-
-        Args:
-            text: Input text to synthesize
-            num_steps: Number of ODE solver steps (default 16)
-            solver: ODE solver type ("euler", "heun", "rk4")
-            cfg_scale: Classifier-free guidance scale
-            cfg_mode: CFG mode ("joint", "independent", "alternating")
-            cfg_scale_text: Text guidance scale (for independent mode)
-            cfg_scale_speaker: Speaker guidance scale (for independent mode)
-            cfg_min_t: Min timestep for CFG application
-            cfg_max_t: Max timestep for CFG application
-            initial_noise_scale: Initial noise scaling
-            target_latent_std: Target latent standard deviation
-            duration: Target audio duration in seconds
-            return_timing: Return timing dict along with audio
-            cache_mode: SCM policy ("none", "fast", "ultra"). Defaults to instance setting.
-            predictor_order: TaylorSeer extrapolation order (0=reuse, 1=linear)
-
-        Returns:
-            Audio tensor, or tuple of (audio, timings) if return_timing=True
-        """
-        timings = {}
-
-        # Conditioning preparation
-        t_start = time.perf_counter()
-        conditioning_ids = self._prepare_conditioning(text)
-        timings["conditioning"] = time.perf_counter() - t_start
-
-        if duration is None:
-            estimated_duration = max(len(text) * 0.08, 1.0)
-        else:
-            estimated_duration = duration
-
-        num_frames = int(estimated_duration * self.frame_rate)
-        latent_shape = (1, self.latent_size, num_frames)
-
-        # Create SCM context
-        scm_ctx = None
-        effective_cache_mode = cache_mode or self.cache_mode
-        if effective_cache_mode != "none" and solver == "euler":
-            scm_ctx = create_scm_context(
-                mask_policy=effective_cache_mode,
-                num_steps=num_steps,
-                predictor_order=predictor_order,
-            )
-
-        # ODE sampling
-        t_ode_start = time.perf_counter()
-        generated_latents = ODESolver.sample(
-            model=self.flow_model,
-            conditioning_ids=conditioning_ids,
+        cache_mode: str | None = None,
+        predictor_order: int = 1,
+        reference_audio: AudioReference | None = None,
+        reference_sample_rate: int | None = None,
+        speaker_latent: torch.Tensor | None = None,
+    ) -> torch.Tensor | tuple[torch.Tensor, dict[str, float]]:
+        """Synthesize with a meaningful low-step profile and optional timings."""
+        selected = config or self.generation_profile("fast")
+        selected = selected.with_overrides(
             num_steps=num_steps,
-            latent_shape=latent_shape,
             solver=solver,
             cfg_scale=cfg_scale,
             cfg_mode=cfg_mode,
@@ -247,101 +138,182 @@ class RealtimeTTSInference:
             cfg_min_t=cfg_min_t,
             cfg_max_t=cfg_max_t,
             initial_noise_scale=initial_noise_scale,
-            temporal_rescale_k=1.0,
-            temporal_rescale_sigma=3.0,
             target_latent_std=target_latent_std,
+            temporal_rescale_k=temporal_rescale_k,
+            temporal_rescale_sigma=temporal_rescale_sigma,
+        )
+
+        if self.device.type == "cuda":
+            torch.cuda.synchronize(self.device)
+        request_started_at = time.perf_counter()
+        timings: dict[str, float] = {}
+
+        conditioning_started_at = time.perf_counter()
+        conditioning_ids = self._prepare_conditioning(text)
+        resolved_speaker = self._resolve_speaker_latent(
+            reference_audio=reference_audio,
+            reference_sample_rate=reference_sample_rate,
+            speaker_latent=speaker_latent,
+        )
+        timings["conditioning"] = time.perf_counter() - conditioning_started_at
+
+        estimated_duration = self.estimate_duration(text, duration)
+        num_frames = int(estimated_duration * self.frame_rate)
+        latent_shape = (1, self.latent_size, num_frames)
+
+        effective_cache_mode = cache_mode or self.cache_mode
+        scm_ctx = None
+        if effective_cache_mode != "none" and selected.solver == "euler":
+            scm_ctx = create_scm_context(
+                mask_policy=effective_cache_mode,
+                num_steps=selected.num_steps,
+                predictor_order=predictor_order,
+            )
+
+        effective_cfg = self._effective_cfg(
+            cfg_scale=selected.cfg_scale,
+            cfg_mode=selected.cfg_mode,
+            cfg_scale_text=selected.cfg_scale_text,
+            cfg_scale_speaker=selected.cfg_scale_speaker,
+            speaker_latent=resolved_speaker,
+        )
+        effective_cfg_scale, effective_cfg_mode, text_scale, speaker_scale = effective_cfg
+
+        ode_started_at = time.perf_counter()
+        first_step_finished_at = None
+        first_step_recorded = False
+        ode_start_event = None
+        first_step_event = None
+        if return_timing and self.device.type == "cuda":
+            ode_start_event = torch.cuda.Event(enable_timing=True)
+            first_step_event = torch.cuda.Event(enable_timing=True)
+            ode_start_event.record()
+
+        def record_first_step(step_idx: int, latents: torch.Tensor) -> None:
+            del latents
+            nonlocal first_step_finished_at, first_step_recorded
+            if step_idx != 0 or first_step_recorded:
+                return
+            if self.device.type == "cuda":
+                assert first_step_event is not None
+                first_step_event.record()
+            else:
+                first_step_finished_at = time.perf_counter()
+            first_step_recorded = True
+
+        generated_latents = ODESolver.sample(
+            model=self.flow_model,
+            conditioning_ids=conditioning_ids,
+            num_steps=selected.num_steps,
+            latent_shape=latent_shape,
+            solver=selected.solver,
+            cfg_scale=effective_cfg_scale,
+            cfg_mode=effective_cfg_mode,
+            cfg_scale_text=text_scale,
+            cfg_scale_speaker=speaker_scale,
+            cfg_min_t=selected.cfg_min_t,
+            cfg_max_t=selected.cfg_max_t,
+            initial_noise_scale=selected.initial_noise_scale,
+            temporal_rescale_k=selected.temporal_rescale_k,
+            temporal_rescale_sigma=selected.temporal_rescale_sigma,
+            target_latent_std=selected.target_latent_std,
             conditioning_mask=None,
+            speaker_latent=resolved_speaker,
             show_progress=False,
             device=self.device,
             scm_ctx=scm_ctx,
+            step_callback=record_first_step if return_timing else None,
         )
         if self.device.type == "cuda":
             torch.cuda.synchronize(self.device)
-        timings["ode_sampling"] = time.perf_counter() - t_ode_start
+        timings["ode_sampling"] = time.perf_counter() - ode_started_at
 
-        # Record SCM caching statistics
         if scm_ctx is not None:
-            timings["cached_steps"] = scm_ctx.cached_steps
-            timings["total_steps"] = scm_ctx.total_steps
+            timings["cached_steps"] = float(scm_ctx.cached_steps)
+            timings["total_steps"] = float(scm_ctx.total_steps)
             timings["cache_ratio"] = scm_ctx.cache_ratio
 
-        # TTFT: Time to first frame (conditioning + first ODE step)
-        timings["ttft"] = timings["conditioning"] + (timings["ode_sampling"] / num_steps)
+        # This global-flow model emits no streamable token or audio before
+        # integration finishes. TTFT is an internal first-step milestone.
+        if ode_start_event is not None and first_step_event is not None and first_step_recorded:
+            timings["ttft"] = (
+                ode_started_at
+                - request_started_at
+                + ode_start_event.elapsed_time(first_step_event) / 1000.0
+            )
+        elif first_step_finished_at is not None:
+            timings["ttft"] = first_step_finished_at - request_started_at
 
-        # Decoding
-        t_decode_start = time.perf_counter()
+        decode_started_at = time.perf_counter()
         audio = self._decode(generated_latents)
         if self.device.type == "cuda":
             torch.cuda.synchronize(self.device)
-        timings["decoding"] = time.perf_counter() - t_decode_start
+        timings["decoding"] = time.perf_counter() - decode_started_at
 
-        # Total time
-        timings["total"] = timings["conditioning"] + timings["ode_sampling"] + timings["decoding"]
-
+        transfer_started_at = time.perf_counter()
         audio = audio.squeeze().cpu()
+        timings["output_transfer"] = time.perf_counter() - transfer_started_at
+        timings["ttfa"] = time.perf_counter() - request_started_at
+        timings["total"] = timings["ttfa"]
+        timings["audio_duration"] = audio.numel() / self.sample_rate
 
         if return_timing:
             return audio, timings
         return audio
 
-    def _split_text(self, text: str, chunk_size: int, overlap: int) -> list[str]:
-        """Split text into chunks at sentence boundaries when possible."""
-        chunks = []
-        remaining = text
-        while remaining:
-            if len(remaining) <= chunk_size:
-                chunks.append(remaining)
-                break
-            split_point = chunk_size
-            for punct in [". ", "! ", "? ", ", ", "; ", " "]:
-                idx = remaining[:chunk_size].rfind(punct)
-                if idx > chunk_size // 2:
-                    split_point = idx + len(punct)
-                    break
-            chunk = remaining[:split_point].strip()
-            if chunk:
-                chunks.append(chunk)
-            remaining = (
-                remaining[split_point - overlap :].strip()
-                if overlap
-                else remaining[split_point:].strip()
-            )
-        return chunks
-
-    def save_audio(self, audio: torch.Tensor, path: str):
-        """Save audio tensor to file."""
-        if audio.ndim == 1:
-            audio = audio.unsqueeze(0)
-        torchaudio.save(path, audio, self.sample_rate)
-
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="Run the low-step Vyvo Turbo inference pipeline")
-    parser.add_argument("--checkpoint", required=True)
+    """Build the meaningful low-step inference CLI."""
+    settings = load_inference_settings()
+    parser = argparse.ArgumentParser(description="Run low-step Vyvo Turbo inference")
+    parser.add_argument(
+        "--checkpoint",
+        default=MAIN_MODEL_HF_ID,
+        help=(
+            "Local EchoDiT checkpoint/snapshot or Hugging Face model ID "
+            f"(default: {MAIN_MODEL_HF_ID})"
+        ),
+    )
     parser.add_argument("--text", required=True)
     parser.add_argument("--output", type=Path, default=Path("realtime-output.wav"))
     parser.add_argument("--device", default="cuda")
+    parser.add_argument(
+        "--profile",
+        choices=tuple(settings.profiles),
+        default="fast",
+        help="Meaningful generation profile (default: fast)",
+    )
+    parser.add_argument("--num-steps", type=int, help="Override the profile step count")
+    parser.add_argument(
+        "--solver",
+        choices=("euler", "heun", "rk4"),
+        help="Override the profile solver",
+    )
+    parser.add_argument("--duration", type=float)
     parser.add_argument("--compile", action="store_true", dest="compile_model")
-    parser.add_argument("--num-steps", type=int, default=16)
     parser.add_argument(
         "--cache-mode",
         choices=("none", "fast", "ultra"),
         default="none",
     )
-    parser.add_argument(
-        "--dacvae-model",
-        default="facebook/dacvae-watermarked",
-    )
-    parser.add_argument(
-        "--dacvae-backend",
-        choices=DACVAE_BACKENDS,
-        default="bundled",
-    )
+    parser.add_argument("--dacvae-model", default=DEFAULT_DACVAE_HF_ID)
+    parser.add_argument("--dacvae-backend", choices=DACVAE_BACKENDS, default="bundled")
+    parser.add_argument("--reference-audio", type=Path)
+    parser.add_argument("--seed", type=int, default=1234)
+    parser.add_argument("--base-weights", action="store_true")
     return parser
 
 
 def main() -> None:
     args = build_parser().parse_args()
+    config = (
+        load_inference_settings()
+        .profile(args.profile)
+        .with_overrides(
+            num_steps=args.num_steps,
+            solver=args.solver,
+        )
+    )
     tts = RealtimeTTSInference(
         flow_model_path=args.checkpoint,
         dacvae_model=args.dacvae_model,
@@ -349,16 +321,25 @@ def main() -> None:
         device=args.device,
         compile_model=args.compile_model,
         cache_mode=args.cache_mode,
+        prefer_ema=not args.base_weights,
     )
+    torch.manual_seed(args.seed)
+    if tts.device.type == "cuda":
+        torch.cuda.manual_seed_all(args.seed)
+
     audio, timings = tts.synthesize_fast(
         args.text,
-        num_steps=args.num_steps,
+        config=config,
+        duration=args.duration,
+        reference_audio=args.reference_audio,
         return_timing=True,
     )
     args.output.parent.mkdir(parents=True, exist_ok=True)
     tts.save_audio(audio, str(args.output))
     print(f"Saved {len(audio) / tts.sample_rate:.2f}s audio to {args.output}")
     print(f"Generation time: {timings['total']:.3f}s")
+    print(f"TTFT (first latent step, not streamable audio): {timings['ttft']:.3f}s")
+    print(f"TTFA (complete waveform): {timings['ttfa']:.3f}s")
 
 
 if __name__ == "__main__":
