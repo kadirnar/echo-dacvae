@@ -14,6 +14,31 @@ except ModuleNotFoundError:  # pragma: no cover - exercised on Python 3.10
 
 SOLVERS = ("euler", "heun", "rk4")
 CFG_MODES = ("joint", "independent", "alternating")
+CACHE_MODES = ("none", "cache_dit")
+CACHE_DIT_MIN_STEPS = 8
+
+
+def validate_cache_dit_options(
+    *,
+    num_steps: int,
+    solver: str,
+    cfg_scale: float,
+    cfg_mode: str,
+    cfg_min_t: float,
+    cfg_max_t: float,
+) -> None:
+    """Validate the fixed-shape solver path required by Cache-DiT."""
+    if num_steps < CACHE_DIT_MIN_STEPS:
+        raise ValueError(f"Cache-DiT turbo mode requires at least {CACHE_DIT_MIN_STEPS} steps.")
+    if solver != "euler":
+        raise ValueError("Cache-DiT turbo mode currently requires the Euler solver.")
+    if cfg_scale != 1.0:
+        if cfg_mode == "alternating":
+            raise ValueError("Cache-DiT turbo mode does not support alternating CFG.")
+        if cfg_min_t != 0.0 or cfg_max_t != 1.0:
+            raise ValueError(
+                "Cache-DiT requires a fixed CFG batch; use cfg_min_t=0 and cfg_max_t=1."
+            )
 
 
 @dataclass(frozen=True)
@@ -60,6 +85,7 @@ class GenerationConfig:
     temporal_rescale_k: float
     temporal_rescale_sigma: float
     target_latent_std: float
+    cache_mode: str = "none"
 
     def __post_init__(self) -> None:
         if self.num_steps <= 0:
@@ -68,12 +94,25 @@ class GenerationConfig:
             raise ValueError(f"Unknown solver {self.solver!r}; expected one of {SOLVERS}.")
         if self.cfg_mode not in CFG_MODES:
             raise ValueError(f"Unknown CFG mode {self.cfg_mode!r}; expected one of {CFG_MODES}.")
+        if self.cache_mode not in CACHE_MODES:
+            raise ValueError(
+                f"Unknown cache mode {self.cache_mode!r}; expected one of {CACHE_MODES}."
+            )
         if not 0 <= self.cfg_min_t <= self.cfg_max_t <= 1:
             raise ValueError("CFG bounds must satisfy 0 <= cfg_min_t <= cfg_max_t <= 1.")
         if self.initial_noise_scale <= 0:
             raise ValueError("initial_noise_scale must be positive.")
         if self.target_latent_std <= 0:
             raise ValueError("target_latent_std must be positive.")
+        if self.cache_mode == "cache_dit":
+            validate_cache_dit_options(
+                num_steps=self.num_steps,
+                solver=self.solver,
+                cfg_scale=self.cfg_scale,
+                cfg_mode=self.cfg_mode,
+                cfg_min_t=self.cfg_min_t,
+                cfg_max_t=self.cfg_max_t,
+            )
 
     def with_overrides(self, **overrides: Any) -> "GenerationConfig":
         """Return a validated copy with non-None overrides applied."""
@@ -122,10 +161,13 @@ def load_inference_settings() -> InferenceSettings:
 
 
 __all__ = [
+    "CACHE_DIT_MIN_STEPS",
+    "CACHE_MODES",
     "CFG_MODES",
     "SOLVERS",
     "DurationConfig",
     "GenerationConfig",
     "InferenceSettings",
     "load_inference_settings",
+    "validate_cache_dit_options",
 ]

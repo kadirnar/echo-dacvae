@@ -97,7 +97,8 @@ def validate_tts_dataset(
     if use_speaker_conditioning and "speaker_latents" not in column_names:
         raise ValueError(
             "Speaker conditioning is enabled, but the dataset has no speaker_latents column. "
-            "Prepare references with --speaker-id-column or disable speaker conditioning."
+            "Prepare references with the dataset API's speaker_id_column option "
+            "or disable speaker conditioning."
         )
 
     for index in range(len(dataset)):

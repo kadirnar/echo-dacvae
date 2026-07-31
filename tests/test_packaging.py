@@ -41,19 +41,16 @@ class PackagingMetadataTest(unittest.TestCase):
         self.assertTrue(requirements.issubset(dependencies | optional_dependencies))
         self.assertIn("tomli>=2.0; python_version < '3.11'", dependencies)
 
-    def test_installed_commands_target_packaged_modules(self):
-        scripts = self.metadata["project"]["scripts"]
+    def test_package_does_not_install_commands(self):
+        self.assertNotIn("scripts", self.metadata["project"])
 
-        self.assertEqual(scripts["vyvo-download"], "vyvotts.cli.download:main")
-        for target in scripts.values():
-            module_name, separator, function_name = target.partition(":")
-            self.assertEqual(separator, ":")
-            self.assertTrue(function_name)
-            module_path = ROOT.joinpath(*module_name.split("."))
-            self.assertTrue(
-                module_path.with_suffix(".py").is_file() or (module_path / "__init__.py").is_file(),
-                target,
-            )
+    def test_cache_dit_is_an_optional_turbo_dependency(self):
+        project = self.metadata["project"]
+
+        self.assertFalse(
+            any(dependency.startswith("cache-dit") for dependency in project["dependencies"])
+        )
+        self.assertEqual(project["optional-dependencies"]["turbo"], ["cache-dit>=1.5,<2"])
 
     def test_yaml_and_toml_configs_are_package_data(self):
         package_data = self.metadata["tool"]["setuptools"]["package-data"]["vyvotts"]
@@ -61,10 +58,10 @@ class PackagingMetadataTest(unittest.TestCase):
         self.assertIn("configs/*.yaml", package_data)
         self.assertIn("configs/*.toml", package_data)
 
-    def test_downloader_is_not_a_root_script(self):
+    def test_downloader_is_a_library_api(self):
         self.assertFalse((ROOT / "hf_down.py").exists())
         self.assertTrue((ROOT / "vyvotts" / "hub.py").is_file())
-        self.assertTrue((ROOT / "vyvotts" / "cli" / "download.py").is_file())
+        self.assertFalse((ROOT / "vyvotts" / "cli").exists())
 
 
 if __name__ == "__main__":

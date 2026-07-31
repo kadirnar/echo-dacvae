@@ -1,6 +1,4 @@
-import argparse
 import os
-from collections.abc import Sequence
 
 import torch
 import torch.distributed as dist
@@ -25,7 +23,8 @@ try:
     from datasets import load_from_disk
     from transformers import Trainer, TrainingArguments
 except (ImportError, RuntimeError) as exc:
-    # Keep command help available without importing the optional training stack.
+    # Keep the module importable without the optional training stack. Calling
+    # the fine-tuning API still fails early with a useful dependency hint.
     _TRAINING_IMPORT_ERROR = exc
     wandb = None
     yaml = None
@@ -206,21 +205,16 @@ class EchoDiTFineTuner(Trainer):
             print(f"Model saved to {flow_model_dir}")
 
 
-def build_parser() -> argparse.ArgumentParser:
-    """Build the fine-tuning CLI without requiring optional dependencies."""
-    parser = argparse.ArgumentParser(description="Fine-tune EchoDiT TTS model")
-    parser.add_argument(
-        "--config",
-        type=str,
-        default=os.path.join(os.path.dirname(__file__), "configs/finetune_config.yaml"),
-        help="Path to config file",
-    )
-    return parser
+DEFAULT_FINETUNE_CONFIG_PATH = os.path.join(
+    os.path.dirname(__file__),
+    "configs/finetune_config.yaml",
+)
 
 
-def main(argv: Sequence[str] | None = None):
-    """Main fine-tuning function."""
-    args = build_parser().parse_args(argv)
+def finetune(
+    config_path: str | os.PathLike[str] = DEFAULT_FINETUNE_CONFIG_PATH,
+) -> None:
+    """Fine-tune EchoDiT with the settings in a YAML configuration file."""
     if _TRAINING_IMPORT_ERROR is not None:
         raise RuntimeError(
             "Fine-tuning dependencies are unavailable. Install the bounded training "
@@ -228,7 +222,7 @@ def main(argv: Sequence[str] | None = None):
         ) from _TRAINING_IMPORT_ERROR
 
     # Load config
-    with open(args.config, encoding="utf-8") as f:
+    with open(config_path, encoding="utf-8") as f:
         config = yaml.safe_load(f)
 
     # Initialize distributed training FIRST (before any CUDA operations)
@@ -367,8 +361,9 @@ def main(argv: Sequence[str] | None = None):
     if not os.path.exists(tts_dataset_local):
         raise FileNotFoundError(
             f"Dataset not found: {tts_dataset_local}\n"
-            "Run: python -m vyvotts.dataset.prepare_dataset "
-            f"--source local --input_dir <audio_dir> --output {tts_dataset_local}"
+            "Create it with "
+            "`vyvotts.dataset.prepare_dataset.prepare_from_local_folder("
+            f"input_dir='path/to/audio', output_dir={tts_dataset_local!r})`."
         )
 
     if is_main:
@@ -454,7 +449,3 @@ def main(argv: Sequence[str] | None = None):
     # Cleanup distributed
     if dist.is_initialized():
         dist.destroy_process_group()
-
-
-if __name__ == "__main__":
-    main()

@@ -120,14 +120,73 @@ class VoiceCloningTest(unittest.TestCase):
             cfg_mode="joint",
             speaker_latent=reference,
             speaker_mask=torch.tensor([[True, False]]),
+            fuse_cfg_branches=True,
         )
 
-        self.assertIs(seen_references[0], reference)
-        self.assertEqual(tuple(seen_references[1].shape), (1, 2, 8))
-        self.assertEqual(seen_references[1].count_nonzero().item(), 0)
-        self.assertEqual(len(seen_masks), 2)
-        for mask in seen_masks:
-            torch.testing.assert_close(mask, torch.tensor([[True, False]]))
+        self.assertEqual(len(seen_references), 1)
+        self.assertEqual(tuple(seen_references[0].shape), (2, 2, 8))
+        torch.testing.assert_close(seen_references[0][0], reference[0])
+        self.assertEqual(seen_references[0][1].count_nonzero().item(), 0)
+        self.assertEqual(len(seen_masks), 1)
+        torch.testing.assert_close(
+            seen_masks[0],
+            torch.tensor([[True, False], [True, False]]),
+        )
+
+    def test_independent_cfg_is_fused_without_changing_the_formula(self):
+        model = FlowMatchingEchoDiT.__new__(FlowMatchingEchoDiT)
+        torch.nn.Module.__init__(model)
+        model.use_speaker_conditioning = True
+        model.register_buffer("null_speaker_embed", torch.zeros(1, 2, 4))
+        forward_calls = []
+
+        def fake_forward(
+            self,
+            latents,
+            conditioning_ids,
+            timesteps,
+            attention_mask=None,
+            speaker_latent=None,
+            use_cfg_dropout=False,
+            speaker_mask=None,
+        ):
+            del self, timesteps, attention_mask, use_cfg_dropout, speaker_mask
+            forward_calls.append(latents.shape[0])
+            text_value = conditioning_ids.float().sum(dim=1)
+            speaker_value = speaker_latent.float().mean(dim=(1, 2))
+            value = text_value + speaker_value
+            return value[:, None, None].expand_as(latents)
+
+        model.forward = MethodType(fake_forward, model)
+        output = model.forward_with_cfg(
+            torch.zeros(1, 2, 2),
+            torch.ones(1, 2, dtype=torch.long),
+            torch.zeros(1),
+            cfg_scale=2.0,
+            cfg_mode="independent",
+            cfg_scale_text=2.5,
+            cfg_scale_speaker=2.0,
+            speaker_latent=torch.ones(1, 2, 4),
+            fuse_cfg_branches=True,
+        )
+
+        self.assertEqual(forward_calls, [3])
+        torch.testing.assert_close(output, torch.full_like(output, 10.0))
+
+        forward_calls.clear()
+        sequential_output = model.forward_with_cfg(
+            torch.zeros(1, 2, 2),
+            torch.ones(1, 2, dtype=torch.long),
+            torch.zeros(1),
+            cfg_scale=2.0,
+            cfg_mode="independent",
+            cfg_scale_text=2.5,
+            cfg_scale_speaker=2.0,
+            speaker_latent=torch.ones(1, 2, 4),
+        )
+
+        self.assertEqual(forward_calls, [1, 1, 1])
+        torch.testing.assert_close(sequential_output, output)
 
     def test_frame_level_speaker_mask_is_reduced_to_patches(self):
         class FakeDiT(torch.nn.Module):

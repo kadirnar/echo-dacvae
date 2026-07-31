@@ -27,24 +27,6 @@ warnings.filterwarnings("ignore", category=UserWarning, module="torchaudio")
 warnings.filterwarnings("ignore", category=FutureWarning)
 
 
-# =============================================================================
-# Configuration - Modify these parameters as needed
-# =============================================================================
-DATASET_NAME = "username/dataset-name"  # HuggingFace dataset name
-OUTPUT_DIR = "./data/dataset-dacvae-tokenized"
-SPLIT = "train"
-DACVAE_MODEL = "facebook/dacvae-watermarked"
-DACVAE_BACKEND = "bundled"
-MAX_SAMPLES = None  # Set to a number to limit samples, None for all
-PUSH_TO_HUB = None  # Set to "username/repo-name" to push, None to skip
-
-# Speaker-ID settings
-USE_SPEAKER_ID = True  # Enable speaker-ID based training
-SPEAKER_ID_COLUMN = "speaker_id"  # Column name for speaker ID
-MAX_SPEAKER_REF_SECONDS = 120  # Max speaker reference duration (2 minutes)
-# =============================================================================
-
-
 def setup_distributed():
     """Setup distributed training if available."""
     if "LOCAL_RANK" in os.environ:
@@ -407,18 +389,3 @@ def prepare_dataset(
         print(f"  Special tokens: {START_OF_TEXT} to {PAD_TOKEN}")
 
     cleanup_distributed()
-
-
-if __name__ == "__main__":
-    prepare_dataset(
-        dataset_name=DATASET_NAME,
-        output_dir=OUTPUT_DIR,
-        split=SPLIT,
-        dacvae_model=DACVAE_MODEL,
-        dacvae_backend=DACVAE_BACKEND,
-        max_samples=MAX_SAMPLES,
-        push_to_hub=PUSH_TO_HUB,
-        use_speaker_id=USE_SPEAKER_ID,
-        speaker_id_column=SPEAKER_ID_COLUMN,
-        max_speaker_ref_seconds=MAX_SPEAKER_REF_SECONDS,
-    )

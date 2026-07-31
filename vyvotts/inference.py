@@ -1,6 +1,6 @@
-import argparse
 import math
 import time
+from contextlib import nullcontext
 from pathlib import Path
 
 import tiktoken
@@ -8,13 +8,18 @@ import torch
 import torch.nn.functional as F
 import torchaudio
 
+from vyvotts.caching import CacheDiTSession, CacheDiTStats
 from vyvotts.checkpoint import (
     DEFAULT_DACVAE_HF_ID,
     MAIN_MODEL_HF_ID,
     FlowCheckpoint,
 )
-from vyvotts.configuration import GenerationConfig, load_inference_settings
-from vyvotts.dacvae import DACVAE_BACKENDS, load_dacvae
+from vyvotts.configuration import (
+    GenerationConfig,
+    load_inference_settings,
+    validate_cache_dit_options,
+)
+from vyvotts.dacvae import load_dacvae
 from vyvotts.models.flow_matching import create_flow_matching_echodit
 from vyvotts.solvers.ode_solver import ODESolver
 from vyvotts.tokenization import TOTAL_VOCAB_SIZE, encode_tts_text
@@ -84,6 +89,7 @@ class FlowMatchingTTSInference:
         self.latent_size = latent_size
         self.max_reference_seconds = max_reference_seconds
         self.settings = load_inference_settings()
+        self.last_cache_stats = CacheDiTStats()
         checkpoint = FlowCheckpoint.load(flow_model_path, prefer_ema=prefer_ema)
         if text_vocab_size is None:
             text_vocab_size = checkpoint.infer_text_vocab_size(TOTAL_VOCAB_SIZE)
@@ -348,6 +354,7 @@ class FlowMatchingTTSInference:
         temporal_rescale_sigma: float = 2.5,
         # Latent rescaling (match training data)
         target_latent_std: float | None = 0.74,
+        cache_mode: str = "none",
         # Other
         duration: float | None = None,
         show_progress: bool = True,
@@ -372,6 +379,7 @@ class FlowMatchingTTSInference:
             temporal_rescale_k: Temporal rescaling (1.0=off, 1.1-1.2=consistent)
             temporal_rescale_sigma: Temporal rescaling sigma
             target_latent_std: Target latent std (0.74 from training data)
+            cache_mode: ``"cache_dit"`` enables DBCache for the EchoDiT blocks
             duration: Target duration in seconds (None = auto-estimate)
             show_progress: Whether to show progress bar
             reference_audio: Reference WAV path or waveform for voice cloning
@@ -406,32 +414,55 @@ class FlowMatchingTTSInference:
 
         generation_started_at = time.perf_counter()
 
+        if cache_mode not in ("none", "cache_dit"):
+            raise ValueError("cache_mode must be 'none' or 'cache_dit'.")
+        if cache_mode == "cache_dit":
+            validate_cache_dit_options(
+                num_steps=num_steps,
+                solver=solver,
+                cfg_scale=cfg_scale,
+                cfg_mode=cfg_mode,
+                cfg_min_t=cfg_min_t,
+                cfg_max_t=cfg_max_t,
+            )
+
+        cache_context = (
+            CacheDiTSession(self.flow_model, num_steps=num_steps)
+            if cache_mode == "cache_dit"
+            else nullcontext(None)
+        )
+
         # Generate latents with ODE solver
         # EchoDiT's built-in text encoder processes conditioning_ids
-        generated_latents = ODESolver.sample(
-            model=self.flow_model,
-            conditioning_ids=conditioning_ids,
-            num_steps=num_steps,
-            latent_shape=latent_shape,
-            solver=solver,
-            # CFG parameters
-            cfg_scale=cfg_scale,
-            cfg_mode=cfg_mode,
-            cfg_scale_text=cfg_scale_text,
-            cfg_scale_speaker=cfg_scale_speaker,
-            cfg_min_t=cfg_min_t,
-            cfg_max_t=cfg_max_t,
-            # Noise and rescaling
-            initial_noise_scale=initial_noise_scale,
-            temporal_rescale_k=temporal_rescale_k,
-            temporal_rescale_sigma=temporal_rescale_sigma,
-            # Latent rescaling
-            target_latent_std=target_latent_std,
-            # Other
-            conditioning_mask=None,
-            speaker_latent=speaker_latent,
-            show_progress=show_progress,
-            device=self.device,
+        with cache_context as cache_session:
+            generated_latents = ODESolver.sample(
+                model=self.flow_model,
+                conditioning_ids=conditioning_ids,
+                num_steps=num_steps,
+                latent_shape=latent_shape,
+                solver=solver,
+                # CFG parameters
+                cfg_scale=cfg_scale,
+                cfg_mode=cfg_mode,
+                cfg_scale_text=cfg_scale_text,
+                cfg_scale_speaker=cfg_scale_speaker,
+                cfg_min_t=cfg_min_t,
+                cfg_max_t=cfg_max_t,
+                # Noise and rescaling
+                initial_noise_scale=initial_noise_scale,
+                temporal_rescale_k=temporal_rescale_k,
+                temporal_rescale_sigma=temporal_rescale_sigma,
+                # Latent rescaling
+                target_latent_std=target_latent_std,
+                # Other
+                conditioning_mask=None,
+                speaker_latent=speaker_latent,
+                fuse_cfg_branches=cache_mode == "cache_dit",
+                show_progress=show_progress,
+                device=self.device,
+            )
+        self.last_cache_stats = (
+            cache_session.stats if isinstance(cache_session, CacheDiTSession) else CacheDiTStats()
         )
 
         # Decode with DACVAE
@@ -474,6 +505,7 @@ class FlowMatchingTTSInference:
             temporal_rescale_k=config.temporal_rescale_k,
             temporal_rescale_sigma=config.temporal_rescale_sigma,
             target_latent_std=config.target_latent_std,
+            cache_mode=config.cache_mode,
             duration=duration,
             show_progress=show_progress,
             reference_audio=reference_audio,
@@ -552,6 +584,7 @@ class FlowMatchingTTSInference:
         temporal_rescale_k: float = 1.05,
         temporal_rescale_sigma: float = 2.5,
         target_latent_std: float | None = 0.74,
+        cache_mode: str = "none",
         reference_audio: AudioReference | None = None,
         reference_sample_rate: int | None = None,
         speaker_latent: torch.Tensor | None = None,
@@ -572,93 +605,9 @@ class FlowMatchingTTSInference:
             temporal_rescale_k=temporal_rescale_k,
             temporal_rescale_sigma=temporal_rescale_sigma,
             target_latent_std=target_latent_std,
+            cache_mode=cache_mode,
             reference_audio=reference_audio,
             reference_sample_rate=reference_sample_rate,
             speaker_latent=speaker_latent,
         )
         self.save_audio(audio, output_path)
-
-
-def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="Synthesize speech with Vyvo Turbo")
-    parser.add_argument(
-        "--checkpoint",
-        default=MAIN_MODEL_HF_ID,
-        help=(
-            "Local EchoDiT checkpoint/snapshot or Hugging Face model ID "
-            f"(default: {MAIN_MODEL_HF_ID})"
-        ),
-    )
-    parser.add_argument("--text", required=True, help="Text to synthesize")
-    parser.add_argument("--output", type=Path, default=Path("output.wav"))
-    parser.add_argument("--device", default="cuda")
-    parser.add_argument(
-        "--dacvae-model",
-        default=DEFAULT_DACVAE_HF_ID,
-        help="DACVAE checkpoint path or Hugging Face repository ID",
-    )
-    parser.add_argument(
-        "--dacvae-backend",
-        choices=DACVAE_BACKENDS,
-        default="bundled",
-    )
-    parser.add_argument(
-        "--profile",
-        choices=tuple(load_inference_settings().profiles),
-        default="quality",
-        help="Generation profile from configs/inference.toml (default: quality)",
-    )
-    parser.add_argument("--num-steps", type=int, help="Override the profile step count")
-    parser.add_argument(
-        "--solver",
-        choices=("euler", "heun", "rk4"),
-        help="Override the profile ODE solver",
-    )
-    parser.add_argument("--duration", type=float)
-    parser.add_argument(
-        "--reference-audio",
-        type=Path,
-        help="Reference WAV for a speaker-conditioned checkpoint",
-    )
-    parser.add_argument("--seed", type=int, default=1234)
-    parser.add_argument(
-        "--base-weights",
-        action="store_true",
-        help="Use the full base checkpoint instead of preferring the EMA overlay",
-    )
-    return parser
-
-
-def main() -> None:
-    args = build_parser().parse_args()
-    inference = FlowMatchingTTSInference(
-        flow_model_path=args.checkpoint,
-        dacvae_model=args.dacvae_model,
-        dacvae_backend=args.dacvae_backend,
-        device=args.device,
-        prefer_ema=not args.base_weights,
-    )
-    config = inference.generation_profile(args.profile).with_overrides(
-        num_steps=args.num_steps,
-        solver=args.solver,
-    )
-    torch.manual_seed(args.seed)
-    if inference.device.type == "cuda":
-        torch.cuda.manual_seed_all(args.seed)
-
-    args.output.parent.mkdir(parents=True, exist_ok=True)
-    audio = inference.synthesize_with_config(
-        args.text,
-        config,
-        duration=args.duration,
-        reference_audio=args.reference_audio,
-    )
-    inference.save_audio(audio, str(args.output))
-    print(
-        f"Generated {audio.numel() / inference.sample_rate:.2f}s with "
-        f"profile={args.profile}, solver={config.solver}, steps={config.num_steps}."
-    )
-
-
-if __name__ == "__main__":
-    main()

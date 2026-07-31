@@ -44,6 +44,7 @@ class ODESolver:
         target_latent_std: float | None = None,
         scm_ctx: Optional["SCMContext"] = None,
         step_callback: Callable[[int, torch.Tensor], None] | None = None,
+        fuse_cfg_branches: bool = False,
     ) -> torch.Tensor:
         if device is None:
             device = next(model.parameters()).device
@@ -84,6 +85,9 @@ class ODESolver:
             apply_cfg: bool,
         ) -> torch.Tensor:
             if apply_cfg:
+                cfg_kwargs = {}
+                if fuse_cfg_branches:
+                    cfg_kwargs["fuse_cfg_branches"] = True
                 return model.forward_with_cfg(
                     x_in,
                     conditioning_ids,
@@ -96,6 +100,7 @@ class ODESolver:
                     cfg_scale_speaker=cfg_scale_speaker,
                     step_idx=step_idx,
                     speaker_mask=speaker_mask,
+                    **cfg_kwargs,
                 )
             if speaker_latent is None:
                 # Preserve compatibility with simple callable models that

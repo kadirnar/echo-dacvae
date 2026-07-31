@@ -1,4 +1,3 @@
-import argparse
 import csv
 import os
 from pathlib import Path
@@ -10,7 +9,7 @@ import torch
 import torchaudio
 from tqdm import tqdm
 
-from vyvotts.dacvae import DACVAE_BACKENDS, load_dacvae
+from vyvotts.dacvae import load_dacvae
 from vyvotts.dataset.speaker_references import (
     build_speaker_index,
     collect_reference_audio,
@@ -26,6 +25,15 @@ except ImportError as exc:
     Audio = None
     Dataset = None
     load_dataset = None
+
+
+def _require_datasets() -> None:
+    """Raise an actionable error when optional dataset tools are unavailable."""
+    if _DATASETS_IMPORT_ERROR is not None:
+        raise RuntimeError(
+            "Dataset preparation dependencies are unavailable. Install them with "
+            "`pip install 'vyvotts[train]'`."
+        ) from _DATASETS_IMPORT_ERROR
 
 
 class DatasetPreparer:
@@ -277,6 +285,7 @@ def prepare_from_hf_dataset(
         max_samples: Maximum samples to process
         device: Device to use
     """
+    _require_datasets()
     print(f"\nLoading dataset: {dataset_name}")
     ds = load_dataset(dataset_name, split=split)
 
@@ -366,6 +375,7 @@ def prepare_from_local_folder(
         audio_extensions: Supported audio extensions
         device: Device to use
     """
+    _require_datasets()
     input_path = Path(input_dir)
     transcript_path = input_path / transcript_file
     audio_extensions = audio_extensions or [".wav", ".mp3", ".flac", ".ogg"]
@@ -450,6 +460,7 @@ def prepare_from_csv(
         base_dir: Base directory for relative paths
         device: Device to use
     """
+    _require_datasets()
     samples = []
     with open(input_file, encoding="utf-8") as f:
         reader = csv.DictReader(f)
@@ -488,6 +499,7 @@ def prepare_from_csv(
 
 def save_dataset(samples: list[dict[str, Any]], output_dir: str):
     """Save processed samples as HuggingFace dataset."""
+    _require_datasets()
     if not samples:
         raise ValueError("No valid samples were prepared.")
     os.makedirs(output_dir, exist_ok=True)
@@ -505,113 +517,3 @@ def save_dataset(samples: list[dict[str, Any]], output_dir: str):
 
     print(f"\nDataset saved to: {output_dir}")
     print(f"Total samples: {len(ds)}")
-
-
-def build_parser() -> argparse.ArgumentParser:
-    """Build the dataset-preparation CLI without loading optional dependencies."""
-    parser = argparse.ArgumentParser(description="Prepare TTS dataset for EchoDiT")
-    parser.add_argument(
-        "--source",
-        type=str,
-        choices=["hf", "local", "csv"],
-        required=True,
-        help="Data source type",
-    )
-    parser.add_argument("--output", type=str, required=True, help="Output directory")
-    parser.add_argument("--device", type=str, default="cuda", help="Device")
-    parser.add_argument(
-        "--dacvae-model",
-        default="facebook/dacvae-watermarked",
-        help="DACVAE checkpoint path or Hugging Face repository ID",
-    )
-    parser.add_argument(
-        "--dacvae-backend",
-        choices=DACVAE_BACKENDS,
-        default="bundled",
-        help="DACVAE implementation to use (default: bundled)",
-    )
-
-    # HuggingFace options
-    parser.add_argument("--dataset", type=str, help="HuggingFace dataset name")
-    parser.add_argument("--split", type=str, default="train", help="Dataset split")
-    parser.add_argument("--audio_column", type=str, default="audio", help="Audio column name")
-    parser.add_argument("--text_column", type=str, default="text", help="Text column name")
-    parser.add_argument("--max_samples", type=int, help="Max samples to process")
-    parser.add_argument(
-        "--speaker-id-column",
-        help=(
-            "HF speaker-ID column. A different same-speaker utterance is encoded "
-            "as speaker_latents for every retained row."
-        ),
-    )
-    parser.add_argument("--max-reference-seconds", type=float, default=30.0)
-    parser.add_argument("--max-reference-utterances", type=int, default=3)
-    parser.add_argument("--reference-seed", type=int, default=1234)
-
-    # Local folder options
-    parser.add_argument("--input_dir", type=str, help="Input directory")
-    parser.add_argument("--transcript_file", type=str, default="transcripts.txt")
-
-    # CSV options
-    parser.add_argument("--input_file", type=str, help="Input CSV file")
-    parser.add_argument("--base_dir", type=str, help="Base dir for relative paths")
-
-    return parser
-
-
-def main(argv: list[str] | None = None):
-    args = build_parser().parse_args(argv)
-    if _DATASETS_IMPORT_ERROR is not None:
-        raise RuntimeError(
-            "Dataset preparation dependencies are unavailable. Install them with "
-            "`pip install 'vyvotts[train]'`."
-        ) from _DATASETS_IMPORT_ERROR
-    if args.speaker_id_column and args.source != "hf":
-        raise ValueError("--speaker-id-column is currently supported for --source hf.")
-
-    if args.source == "hf":
-        if not args.dataset:
-            raise ValueError("--dataset required for HuggingFace source")
-        prepare_from_hf_dataset(
-            dataset_name=args.dataset,
-            output_dir=args.output,
-            audio_column=args.audio_column,
-            text_column=args.text_column,
-            split=args.split,
-            max_samples=args.max_samples,
-            device=args.device,
-            dacvae_model=args.dacvae_model,
-            dacvae_backend=args.dacvae_backend,
-            speaker_id_column=args.speaker_id_column,
-            max_reference_seconds=args.max_reference_seconds,
-            max_reference_utterances=args.max_reference_utterances,
-            reference_seed=args.reference_seed,
-        )
-    elif args.source == "local":
-        if not args.input_dir:
-            raise ValueError("--input_dir required for local source")
-        prepare_from_local_folder(
-            input_dir=args.input_dir,
-            output_dir=args.output,
-            transcript_file=args.transcript_file,
-            device=args.device,
-            dacvae_model=args.dacvae_model,
-            dacvae_backend=args.dacvae_backend,
-        )
-    elif args.source == "csv":
-        if not args.input_file:
-            raise ValueError("--input_file required for CSV source")
-        prepare_from_csv(
-            input_file=args.input_file,
-            output_dir=args.output,
-            audio_column=args.audio_column,
-            text_column=args.text_column,
-            base_dir=args.base_dir,
-            device=args.device,
-            dacvae_model=args.dacvae_model,
-            dacvae_backend=args.dacvae_backend,
-        )
-
-
-if __name__ == "__main__":
-    main()

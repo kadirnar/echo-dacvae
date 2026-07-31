@@ -2,16 +2,14 @@
 
 from __future__ import annotations
 
-import argparse
 import time
-from pathlib import Path
+from contextlib import nullcontext
 
 import torch
 
-from vyvotts.caching import create_scm_context
+from vyvotts.caching import CacheDiTSession, CacheDiTStats, create_scm_context
 from vyvotts.checkpoint import DEFAULT_DACVAE_HF_ID, MAIN_MODEL_HF_ID
-from vyvotts.configuration import GenerationConfig, load_inference_settings
-from vyvotts.dacvae import DACVAE_BACKENDS
+from vyvotts.configuration import GenerationConfig, validate_cache_dit_options
 from vyvotts.inference import AudioReference, FlowMatchingTTSInference
 from vyvotts.solvers.ode_solver import ODESolver
 
@@ -40,10 +38,12 @@ class RealtimeTTSInference(FlowMatchingTTSInference):
         speaker_num_heads: int = 8,
         speaker_intermediate_size: int = 2048,
         use_speaker_conditioning: bool | None = None,
-        cache_mode: str = "none",
+        cache_mode: str | None = None,
         prefer_ema: bool = True,
         max_reference_seconds: float = 30.0,
     ):
+        if compile_model and cache_mode == "cache_dit":
+            raise ValueError("compile_model and Cache-DiT turbo mode cannot be enabled together.")
         super().__init__(
             flow_model_path=flow_model_path,
             dacvae_model=dacvae_model,
@@ -127,8 +127,18 @@ class RealtimeTTSInference(FlowMatchingTTSInference):
         speaker_latent: torch.Tensor | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, dict[str, float]]:
         """Synthesize with a meaningful low-step profile and optional timings."""
-        selected = config or self.generation_profile("fast")
-        selected = selected.with_overrides(
+        profile_config = config or self.generation_profile("fast")
+        effective_cache_mode = (
+            cache_mode
+            if cache_mode is not None
+            else self.cache_mode
+            if self.cache_mode is not None
+            else profile_config.cache_mode
+        )
+        config_cache_mode = (
+            effective_cache_mode if effective_cache_mode in ("none", "cache_dit") else "none"
+        )
+        selected = profile_config.with_overrides(
             num_steps=num_steps,
             solver=solver,
             cfg_scale=cfg_scale,
@@ -141,6 +151,7 @@ class RealtimeTTSInference(FlowMatchingTTSInference):
             target_latent_std=target_latent_std,
             temporal_rescale_k=temporal_rescale_k,
             temporal_rescale_sigma=temporal_rescale_sigma,
+            cache_mode=config_cache_mode,
         )
 
         if self.device.type == "cuda":
@@ -161,15 +172,6 @@ class RealtimeTTSInference(FlowMatchingTTSInference):
         num_frames = int(estimated_duration * self.frame_rate)
         latent_shape = (1, self.latent_size, num_frames)
 
-        effective_cache_mode = cache_mode or self.cache_mode
-        scm_ctx = None
-        if effective_cache_mode != "none" and selected.solver == "euler":
-            scm_ctx = create_scm_context(
-                mask_policy=effective_cache_mode,
-                num_steps=selected.num_steps,
-                predictor_order=predictor_order,
-            )
-
         effective_cfg = self._effective_cfg(
             cfg_scale=selected.cfg_scale,
             cfg_mode=selected.cfg_mode,
@@ -178,6 +180,36 @@ class RealtimeTTSInference(FlowMatchingTTSInference):
             speaker_latent=resolved_speaker,
         )
         effective_cfg_scale, effective_cfg_mode, text_scale, speaker_scale = effective_cfg
+
+        scm_ctx = None
+        cache_dit_context = nullcontext(None)
+        if effective_cache_mode in ("fast", "ultra"):
+            if selected.solver != "euler":
+                raise ValueError("Solver-level caching requires the Euler solver.")
+            scm_ctx = create_scm_context(
+                mask_policy=effective_cache_mode,
+                num_steps=selected.num_steps,
+                predictor_order=predictor_order,
+            )
+        elif effective_cache_mode == "cache_dit":
+            validate_cache_dit_options(
+                num_steps=selected.num_steps,
+                solver=selected.solver,
+                cfg_scale=effective_cfg_scale,
+                cfg_mode=effective_cfg_mode,
+                cfg_min_t=selected.cfg_min_t,
+                cfg_max_t=selected.cfg_max_t,
+            )
+            if self.compile_model:
+                raise RuntimeError(
+                    "Cache-DiT turbo mode cannot be combined with compile_model yet."
+                )
+            cache_dit_context = CacheDiTSession(
+                self.flow_model,
+                num_steps=selected.num_steps,
+            )
+        elif effective_cache_mode != "none":
+            raise ValueError("cache_mode must be 'none', 'cache_dit', 'fast', or 'ultra'.")
 
         ode_started_at = time.perf_counter()
         first_step_finished_at = None
@@ -201,29 +233,31 @@ class RealtimeTTSInference(FlowMatchingTTSInference):
                 first_step_finished_at = time.perf_counter()
             first_step_recorded = True
 
-        generated_latents = ODESolver.sample(
-            model=self.flow_model,
-            conditioning_ids=conditioning_ids,
-            num_steps=selected.num_steps,
-            latent_shape=latent_shape,
-            solver=selected.solver,
-            cfg_scale=effective_cfg_scale,
-            cfg_mode=effective_cfg_mode,
-            cfg_scale_text=text_scale,
-            cfg_scale_speaker=speaker_scale,
-            cfg_min_t=selected.cfg_min_t,
-            cfg_max_t=selected.cfg_max_t,
-            initial_noise_scale=selected.initial_noise_scale,
-            temporal_rescale_k=selected.temporal_rescale_k,
-            temporal_rescale_sigma=selected.temporal_rescale_sigma,
-            target_latent_std=selected.target_latent_std,
-            conditioning_mask=None,
-            speaker_latent=resolved_speaker,
-            show_progress=False,
-            device=self.device,
-            scm_ctx=scm_ctx,
-            step_callback=record_first_step if return_timing else None,
-        )
+        with cache_dit_context as cache_dit_session:
+            generated_latents = ODESolver.sample(
+                model=self.flow_model,
+                conditioning_ids=conditioning_ids,
+                num_steps=selected.num_steps,
+                latent_shape=latent_shape,
+                solver=selected.solver,
+                cfg_scale=effective_cfg_scale,
+                cfg_mode=effective_cfg_mode,
+                cfg_scale_text=text_scale,
+                cfg_scale_speaker=speaker_scale,
+                cfg_min_t=selected.cfg_min_t,
+                cfg_max_t=selected.cfg_max_t,
+                initial_noise_scale=selected.initial_noise_scale,
+                temporal_rescale_k=selected.temporal_rescale_k,
+                temporal_rescale_sigma=selected.temporal_rescale_sigma,
+                target_latent_std=selected.target_latent_std,
+                conditioning_mask=None,
+                speaker_latent=resolved_speaker,
+                fuse_cfg_branches=effective_cache_mode == "cache_dit",
+                show_progress=False,
+                device=self.device,
+                scm_ctx=scm_ctx,
+                step_callback=record_first_step if return_timing else None,
+            )
         if self.device.type == "cuda":
             torch.cuda.synchronize(self.device)
         timings["ode_sampling"] = time.perf_counter() - ode_started_at
@@ -232,6 +266,20 @@ class RealtimeTTSInference(FlowMatchingTTSInference):
             timings["cached_steps"] = float(scm_ctx.cached_steps)
             timings["total_steps"] = float(scm_ctx.total_steps)
             timings["cache_ratio"] = scm_ctx.cache_ratio
+            self.last_cache_stats = CacheDiTStats(
+                cached_steps=scm_ctx.cached_steps,
+                executed_steps=scm_ctx.total_steps,
+            )
+        elif isinstance(cache_dit_session, CacheDiTSession):
+            self.last_cache_stats = cache_dit_session.stats
+            timings["cached_steps"] = float(cache_dit_session.stats.cached_steps)
+            timings["total_steps"] = float(cache_dit_session.stats.executed_steps)
+            timings["cache_ratio"] = cache_dit_session.stats.cache_ratio
+            timings["baseline_block_calls"] = float(cache_dit_session.stats.baseline_block_calls)
+            timings["estimated_block_calls"] = float(cache_dit_session.stats.estimated_block_calls)
+            timings["block_work_reduction"] = cache_dit_session.stats.block_work_reduction
+        else:
+            self.last_cache_stats = CacheDiTStats()
 
         # This global-flow model emits no streamable token or audio before
         # integration finishes. TTFT is an internal first-step milestone.
@@ -260,87 +308,3 @@ class RealtimeTTSInference(FlowMatchingTTSInference):
         if return_timing:
             return audio, timings
         return audio
-
-
-def build_parser() -> argparse.ArgumentParser:
-    """Build the meaningful low-step inference CLI."""
-    settings = load_inference_settings()
-    parser = argparse.ArgumentParser(description="Run low-step Vyvo Turbo inference")
-    parser.add_argument(
-        "--checkpoint",
-        default=MAIN_MODEL_HF_ID,
-        help=(
-            "Local EchoDiT checkpoint/snapshot or Hugging Face model ID "
-            f"(default: {MAIN_MODEL_HF_ID})"
-        ),
-    )
-    parser.add_argument("--text", required=True)
-    parser.add_argument("--output", type=Path, default=Path("realtime-output.wav"))
-    parser.add_argument("--device", default="cuda")
-    parser.add_argument(
-        "--profile",
-        choices=tuple(settings.profiles),
-        default="fast",
-        help="Meaningful generation profile (default: fast)",
-    )
-    parser.add_argument("--num-steps", type=int, help="Override the profile step count")
-    parser.add_argument(
-        "--solver",
-        choices=("euler", "heun", "rk4"),
-        help="Override the profile solver",
-    )
-    parser.add_argument("--duration", type=float)
-    parser.add_argument("--compile", action="store_true", dest="compile_model")
-    parser.add_argument(
-        "--cache-mode",
-        choices=("none", "fast", "ultra"),
-        default="none",
-    )
-    parser.add_argument("--dacvae-model", default=DEFAULT_DACVAE_HF_ID)
-    parser.add_argument("--dacvae-backend", choices=DACVAE_BACKENDS, default="bundled")
-    parser.add_argument("--reference-audio", type=Path)
-    parser.add_argument("--seed", type=int, default=1234)
-    parser.add_argument("--base-weights", action="store_true")
-    return parser
-
-
-def main() -> None:
-    args = build_parser().parse_args()
-    config = (
-        load_inference_settings()
-        .profile(args.profile)
-        .with_overrides(
-            num_steps=args.num_steps,
-            solver=args.solver,
-        )
-    )
-    tts = RealtimeTTSInference(
-        flow_model_path=args.checkpoint,
-        dacvae_model=args.dacvae_model,
-        dacvae_backend=args.dacvae_backend,
-        device=args.device,
-        compile_model=args.compile_model,
-        cache_mode=args.cache_mode,
-        prefer_ema=not args.base_weights,
-    )
-    torch.manual_seed(args.seed)
-    if tts.device.type == "cuda":
-        torch.cuda.manual_seed_all(args.seed)
-
-    audio, timings = tts.synthesize_fast(
-        args.text,
-        config=config,
-        duration=args.duration,
-        reference_audio=args.reference_audio,
-        return_timing=True,
-    )
-    args.output.parent.mkdir(parents=True, exist_ok=True)
-    tts.save_audio(audio, str(args.output))
-    print(f"Saved {len(audio) / tts.sample_rate:.2f}s audio to {args.output}")
-    print(f"Generation time: {timings['total']:.3f}s")
-    print(f"TTFT (first latent step, not streamable audio): {timings['ttft']:.3f}s")
-    print(f"TTFA (complete waveform): {timings['ttfa']:.3f}s")
-
-
-if __name__ == "__main__":
-    main()

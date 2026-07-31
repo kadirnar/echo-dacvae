@@ -1,4 +1,3 @@
-import argparse
 import os
 import shutil
 import warnings
@@ -11,7 +10,7 @@ import torchaudio
 from datasets import Dataset, concatenate_datasets, load_dataset, load_from_disk
 from tqdm import tqdm
 
-from vyvotts.dacvae import DACVAE_BACKENDS, load_dacvae
+from vyvotts.dacvae import load_dacvae
 from vyvotts.dataset.speaker_references import (
     build_speaker_index,
     collect_reference_audio,
@@ -181,56 +180,25 @@ class DataPreparer:
             return None
 
 
-def main():
-    parser = argparse.ArgumentParser(description="Prepare dataset for EchoDiT fine-tuning")
-    parser.add_argument(
-        "--dataset",
-        type=str,
-        required=True,
-        help="HuggingFace dataset name (e.g., 'Vyvo/ElevenLabs-EN-iP95p4xoKVk53GoZ742B')",
-    )
-    parser.add_argument(
-        "--output_dir",
-        type=str,
-        default="finetune_data",
-        help="Output directory for prepared dataset",
-    )
-    parser.add_argument(
-        "--split",
-        type=str,
-        default="train",
-        help="Dataset split to use",
-    )
-    parser.add_argument(
-        "--max_samples",
-        type=int,
-        default=None,
-        help="Maximum number of samples to process (for testing)",
-    )
-    parser.add_argument(
-        "--dacvae_model",
-        type=str,
-        default="facebook/dacvae-watermarked",
-        help="DACVAE model to use",
-    )
-    parser.add_argument(
-        "--dacvae_backend",
-        choices=DACVAE_BACKENDS,
-        default="bundled",
-        help="DACVAE implementation to use (default: bundled)",
-    )
-    parser.add_argument(
-        "--speaker-id-column",
-        help=(
-            "Speaker-ID column. A different same-speaker utterance is encoded "
-            "as speaker_latents for every retained row."
-        ),
-    )
-    parser.add_argument("--audio-column", default="audio")
-    parser.add_argument("--max-reference-seconds", type=float, default=30.0)
-    parser.add_argument("--max-reference-utterances", type=int, default=3)
-    parser.add_argument("--reference-seed", type=int, default=1234)
-    args = parser.parse_args()
+def prepare_finetune_dataset(
+    dataset_name: str,
+    output_dir: str = "finetune_data",
+    *,
+    split: str = "train",
+    max_samples: int | None = None,
+    dacvae_model: str = "facebook/dacvae-watermarked",
+    dacvae_backend: str = "bundled",
+    speaker_id_column: str | None = None,
+    audio_column: str = "audio",
+    max_reference_seconds: float = 30.0,
+    max_reference_utterances: int = 3,
+    reference_seed: int = 1234,
+) -> None:
+    """Prepare a Hugging Face dataset for EchoDiT fine-tuning.
+
+    Distributed execution is enabled automatically when ``LOCAL_RANK`` is set.
+    Speaker-conditioned rows use a different utterance from the same speaker.
+    """
 
     # Setup distributed
     local_rank, world_size, is_distributed = setup_distributed()
@@ -243,36 +211,34 @@ def main():
         print("=" * 80)
         print("EchoDiT Fine-tuning Data Preparation")
         print("=" * 80)
-        print(f"Dataset: {args.dataset}")
-        print(f"Output: {args.output_dir}")
+        print(f"Dataset: {dataset_name}")
+        print(f"Output: {output_dir}")
         print(f"Device: {device}")
         print(f"World size: {world_size}")
         print("=" * 80)
 
     # Load dataset
     if is_main:
-        print(f"\nLoading dataset: {args.dataset}")
+        print(f"\nLoading dataset: {dataset_name}")
 
-    ds = load_dataset(args.dataset, split=args.split)
+    ds = load_dataset(dataset_name, split=split)
 
-    if args.max_samples:
-        ds = ds.select(range(min(args.max_samples, len(ds))))
+    if max_samples:
+        ds = ds.select(range(min(max_samples, len(ds))))
 
     if is_main:
         print(f"Dataset size: {len(ds)} samples")
 
     # Initialize preparer
     preparer = DataPreparer(
-        dacvae_model=args.dacvae_model,
-        dacvae_backend=args.dacvae_backend,
+        dacvae_model=dacvae_model,
+        dacvae_backend=dacvae_backend,
         device=device,
-        max_reference_seconds=args.max_reference_seconds,
+        max_reference_seconds=max_reference_seconds,
     )
 
     speaker_index = (
-        build_speaker_index(ds, args.speaker_id_column)
-        if args.speaker_id_column is not None
-        else None
+        build_speaker_index(ds, speaker_id_column) if speaker_id_column is not None else None
     )
 
     # Split dataset for distributed processing
@@ -300,15 +266,15 @@ def main():
             if speaker_index is not None:
                 reference_indices = select_reference_indices(
                     speaker_index,
-                    speaker_id=example.get(args.speaker_id_column),
+                    speaker_id=example.get(speaker_id_column),
                     target_index=original_index,
-                    maximum_utterances=args.max_reference_utterances,
-                    seed=args.reference_seed,
+                    maximum_utterances=max_reference_utterances,
+                    seed=reference_seed,
                 )
                 speaker_references = collect_reference_audio(
                     ds,
                     reference_indices,
-                    audio_column=args.audio_column,
+                    audio_column=audio_column,
                 )
                 if not speaker_references:
                     skipped_count += 1
@@ -316,7 +282,7 @@ def main():
             result = preparer.process_example(
                 example,
                 speaker_references,
-                audio_column=args.audio_column,
+                audio_column=audio_column,
             )
             if result is not None:
                 processed_examples.append(result)
@@ -339,7 +305,7 @@ def main():
     # Gather results from all GPUs
     if is_distributed:
         # Save shard to temp file
-        shard_path = f"{args.output_dir}_shard_{rank}"
+        shard_path = f"{output_dir}_shard_{rank}"
         shard_ds = Dataset.from_list(processed_examples)
         shard_ds.save_to_disk(shard_path)
 
@@ -350,7 +316,7 @@ def main():
             print("\nCombining shards from all GPUs...")
             all_datasets = []
             for rank in range(world_size):
-                shard_path = f"{args.output_dir}_shard_{rank}"
+                shard_path = f"{output_dir}_shard_{rank}"
                 shard_ds = load_from_disk(shard_path)
                 all_datasets.append(shard_ds)
                 print(f"  Loaded shard {rank}: {len(shard_ds)} samples")
@@ -360,23 +326,23 @@ def main():
             print(f"\nTotal samples: {len(final_ds)}")
 
             # Save final dataset
-            print(f"Saving to {args.output_dir}...")
-            final_ds.save_to_disk(args.output_dir)
+            print(f"Saving to {output_dir}...")
+            final_ds.save_to_disk(output_dir)
 
             # Cleanup temp files
             for rank in range(world_size):
-                shard_path = f"{args.output_dir}_shard_{rank}"
+                shard_path = f"{output_dir}_shard_{rank}"
                 if os.path.exists(shard_path):
                     shutil.rmtree(shard_path)
 
-            print(f"\nDataset saved to: {args.output_dir}")
+            print(f"\nDataset saved to: {output_dir}")
     else:
         # Single GPU - save directly
         final_ds = Dataset.from_list(processed_examples)
         print(f"\nTotal samples: {len(final_ds)}")
-        print(f"Saving to {args.output_dir}...")
-        final_ds.save_to_disk(args.output_dir)
-        print(f"Dataset saved to: {args.output_dir}")
+        print(f"Saving to {output_dir}...")
+        final_ds.save_to_disk(output_dir)
+        print(f"Dataset saved to: {output_dir}")
 
     # Cleanup
     cleanup_distributed()
@@ -385,9 +351,4 @@ def main():
         print("\n" + "=" * 80)
         print("Data preparation complete!")
         print("=" * 80)
-        print("\nNext step: Run fine-tuning with:")
-        print("  python -m vyvotts.finetune")
-
-
-if __name__ == "__main__":
-    main()
+        print("\nThe dataset is ready for EchoDiTFineTuner.")

@@ -22,6 +22,7 @@ from .emilia_prepare import (
     merge_parts,
     prepare_emilia_dataset,
 )
+from .finetune_prepare import prepare_finetune_dataset
 from .prepare import (
     DatasetPreparer,
     prepare_dataset,
@@ -35,6 +36,7 @@ __all__ = [
     "EmiliaPreparer",
     "prepare_emilia_dataset",
     "merge_parts",
+    "prepare_finetune_dataset",
     # Data collators
     "FlowMatchingDataCollator",
     "SimpleTextCollator",
