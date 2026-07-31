@@ -58,6 +58,49 @@ Available profiles:
 `turbo` keeps the same 16 Euler steps as `fast`. Cache-DiT DBCache and DMD reduce
 scheduled middle-block computations; actual latency depends on the GPU and input.
 
+For the lowest steady-state NVIDIA GPU latency, combine the turbo profile,
+full-backbone compilation, CUDA Graphs, and the fast decoder:
+
+```python
+from vyvotts import RealtimeTTSInference
+
+tts = RealtimeTTSInference(
+    device="cuda",
+    dacvae_backend="fast",
+    cache_mode="cache_dit",
+    compile_model=True,
+    compile_mode="reduce-overhead",
+)
+try:
+    audio = tts.synthesize_fast(
+        "The quick brown fox jumps over the lazy dog.",
+        config=tts.generation_profile("turbo"),
+        duration=10.0,
+    )
+finally:
+    tts.close()
+```
+
+Compilation is lazy. The first request for a new text/duration shape can take
+substantially longer; warm up with production shapes before measuring latency.
+
+### RTX 4090 latency benchmark
+
+The following results use `Vyvo/echo-ft`, PyTorch 2.8, CUDA 12.8, Cache-DiT 1.5,
+the fast DACVAE backend, 16 Euler steps, and a fixed 10-second English output.
+Values are calculated from 10 measured runs after three warmups.
+
+| Runtime | TTFT median / P95 | TTFA median / P95 | TTFA speedup |
+| --- | ---: | ---: | ---: |
+| Initial Cache-DiT eager | 96.72 / 115.79 ms | 1258.59 / 1297.74 ms | 1.00x |
+| CPU-sync optimized eager | 62.97 / 65.36 ms | 961.60 / 993.64 ms | 1.31x |
+| Compiled turbo + CUDA Graphs | **29.86 / 30.41 ms** | **468.43 / 478.71 ms** | **2.69x** |
+
+The compiled runtime produces 10 seconds of audio in 0.468 seconds, or about
+21.35x faster than real time. TTFT is the first completed ODE integration step;
+because generation is non-streaming, TTFA is when the complete waveform is on CPU.
+A new fixed shape took about 125 seconds to compile in this clean-cache benchmark.
+
 ## Voice cloning
 
 Voice cloning requires a speaker-conditioned checkpoint:
@@ -133,7 +176,7 @@ python -m unittest discover -s tests -v
 ## Notes
 
 - Generation is non-streaming; TTFA is measured when the full waveform exists.
-- `torch.compile` is experimental. Eager FP32/TF32 is the validated path.
+- Compiled turbo mode uses fixed-shape CUDA Graphs; changing shapes can trigger recompilation.
 - `fast-dacvae` targets Linux systems with NVIDIA CUDA.
 
 ## License

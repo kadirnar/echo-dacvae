@@ -200,6 +200,70 @@ class CacheDiTTest(unittest.TestCase):
         self.assertEqual(calls.calibrator_config.kwargs["dmd_history"], 6)
         self.assertEqual(calls.calibrator_config.kwargs["dmd_rank"], 0)
 
+    def test_persistent_request_refreshes_context_without_removing_hooks(self):
+        calls = SimpleNamespace(refreshes=[], disabled=False)
+
+        class FakeBlockAdapter:
+            def __init__(self, **kwargs):
+                self.kwargs = kwargs
+
+        class FakeConfig:
+            def __init__(self, **kwargs):
+                self.kwargs = kwargs
+
+        fake_api = types.ModuleType("cache_dit")
+        fake_api.__version__ = "1.5.0"
+        fake_api.BlockAdapter = FakeBlockAdapter
+        fake_api.DBCacheConfig = FakeConfig
+        fake_api.DMDCalibratorConfig = FakeConfig
+        fake_api.ForwardPattern = SimpleNamespace(Pattern_3="pattern-3")
+
+        def enable_cache(adapter, **kwargs):
+            del kwargs
+            adapter.kwargs["transformer"]._is_cached = True
+
+        def refresh_context(backbone, **kwargs):
+            calls.refreshes.append((backbone, kwargs))
+
+        def disable_cache(adapter):
+            calls.disabled = True
+            del adapter.kwargs["transformer"]._is_cached
+
+        fake_api.enable_cache = enable_cache
+        fake_api.refresh_context = refresh_context
+        fake_api.disable_cache = disable_cache
+        fake_api.summary = lambda backbone, logging=False: [
+            SimpleNamespace(
+                accumulated_cached_steps=4,
+                accumulated_transformer_executed_steps=18,
+            )
+        ]
+
+        class Backbone(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.blocks = torch.nn.ModuleList([ZeroMLP(), ZeroMLP(), ZeroMLP()])
+
+        model = SimpleNamespace(dit=Backbone())
+        with patch.dict(sys.modules, {"cache_dit": fake_api}):
+            with CacheDiTSession(model, num_steps=16) as session:
+                with session.request(18) as request_session:
+                    self.assertIs(request_session, session)
+                    self.assertTrue(model.dit._is_cached)
+                self.assertTrue(model.dit._is_cached)
+                self.assertFalse(calls.disabled)
+                self.assertEqual(session.stats.cached_steps, 4)
+                self.assertEqual(session.stats.executed_steps, 18)
+
+        self.assertTrue(calls.disabled)
+        self.assertFalse(hasattr(model.dit, "_is_cached"))
+        self.assertEqual(len(calls.refreshes), 1)
+        refreshed_backbone, refresh_kwargs = calls.refreshes[0]
+        self.assertIs(refreshed_backbone, model.dit)
+        self.assertEqual(refresh_kwargs["cache_config"].kwargs["num_inference_steps"], 18)
+        self.assertEqual(refresh_kwargs["calibrator_config"].kwargs["dmd_history"], 6)
+        self.assertFalse(refresh_kwargs["verbose"])
+
 
 @unittest.skipUnless(importlib.util.find_spec("cache_dit"), "Cache-DiT turbo extra not installed")
 class CacheDiTInstalledIntegrationTest(unittest.TestCase):

@@ -110,6 +110,34 @@ def _echo_dit_backbone(model: nn.Module) -> nn.Module:
     return backbone
 
 
+def _cache_configs(
+    api: ModuleType,
+    *,
+    num_steps: int,
+    block_count: int,
+) -> tuple[Any, Any, int]:
+    """Build the fixed turbo policy shared by transient and compiled sessions."""
+    first_blocks = min(8, max(1, block_count // 3))
+    cache_config = api.DBCacheConfig(
+        Fn_compute_blocks=first_blocks,
+        Bn_compute_blocks=0,
+        residual_diff_threshold=0.08,
+        max_warmup_steps=0,
+        max_cached_steps=-1,
+        max_continuous_cached_steps=1,
+        enable_separate_cfg=False,
+        num_inference_steps=num_steps,
+        steps_computation_mask=_turbo_step_mask(num_steps),
+        steps_computation_policy="static",
+    )
+    calibrator_config = api.DMDCalibratorConfig(
+        dmd_history=6,
+        dmd_rank=0,
+        dmd_ridge=1e-8,
+    )
+    return cache_config, calibrator_config, first_blocks
+
+
 class CacheDiTSession:
     """Enable DBCache for one request, capture stats, then restore the model."""
 
@@ -129,6 +157,8 @@ class CacheDiTSession:
         self._backbone: nn.Module | None = None
         self._enabled = False
         self._owns_lock = False
+        self._request_lock = Lock()
+        self._block_count = 0
 
     def __enter__(self) -> "CacheDiTSession":
         if not _SESSION_LOCK.acquire(blocking=False):
@@ -140,7 +170,11 @@ class CacheDiTSession:
             api = _load_cache_dit()
             backbone = _echo_dit_backbone(self.model)
             block_count = len(backbone.blocks)
-            first_blocks = min(8, max(1, block_count // 3))
+            cache_config, calibrator_config, first_blocks = _cache_configs(
+                api,
+                num_steps=self.num_steps,
+                block_count=block_count,
+            )
 
             adapter = api.BlockAdapter(
                 pipe=None,
@@ -151,27 +185,11 @@ class CacheDiTSession:
                 check_num_outputs=True,
                 has_separate_cfg=False,
             )
-            cache_config = api.DBCacheConfig(
-                Fn_compute_blocks=first_blocks,
-                Bn_compute_blocks=0,
-                residual_diff_threshold=0.08,
-                max_warmup_steps=0,
-                max_cached_steps=-1,
-                max_continuous_cached_steps=1,
-                enable_separate_cfg=False,
-                num_inference_steps=self.num_steps,
-                steps_computation_mask=_turbo_step_mask(self.num_steps),
-                steps_computation_policy="static",
-            )
-            calibrator_config = api.DMDCalibratorConfig(
-                dmd_history=6,
-                dmd_rank=0,
-                dmd_ridge=1e-8,
-            )
 
             self._api = api
             self._adapter = adapter
             self._backbone = backbone
+            self._block_count = block_count
             self.stats = CacheDiTStats(
                 version=_cache_dit_version(api),
                 block_count=block_count,
@@ -192,6 +210,61 @@ class CacheDiTSession:
             self._reset_runtime_state()
             raise
         return self
+
+    @property
+    def backbone(self) -> nn.Module:
+        """Return the hooked EchoDiT backbone while the session is active."""
+        if not self._enabled or self._backbone is None:
+            raise RuntimeError("Cache-DiT session is not active.")
+        return self._backbone
+
+    @property
+    def api(self) -> ModuleType:
+        """Return the loaded Cache-DiT module while the session is active."""
+        if not self._enabled or self._api is None:
+            raise RuntimeError("Cache-DiT session is not active.")
+        return self._api
+
+    def refresh(self, num_steps: int) -> None:
+        """Reset a persistent cache context for one new request."""
+        if num_steps < CACHE_DIT_MIN_STEPS:
+            raise ValueError(f"Cache-DiT turbo mode requires at least {CACHE_DIT_MIN_STEPS} steps.")
+        api = self.api
+        backbone = self.backbone
+        refresh_context = getattr(api, "refresh_context", None)
+        if not callable(refresh_context):
+            raise CacheDiTUnavailableError(
+                "The installed Cache-DiT version does not support persistent compiled sessions. "
+                'Install Vyvo Turbo again with pip install -e ".[turbo]".'
+            )
+        cache_config, calibrator_config, first_blocks = _cache_configs(
+            api,
+            num_steps=num_steps,
+            block_count=self._block_count,
+        )
+        refresh_context(
+            backbone,
+            cache_config=cache_config,
+            calibrator_config=calibrator_config,
+            verbose=False,
+        )
+        self.num_steps = num_steps
+        self.stats = CacheDiTStats(
+            version=_cache_dit_version(api),
+            block_count=self._block_count,
+            computed_blocks_per_cached_step=first_blocks,
+        )
+
+    def request(self, num_steps: int) -> "_PersistentCacheDiTRequest":
+        """Create a non-overlapping request context without removing cache hooks."""
+        return _PersistentCacheDiTRequest(self, num_steps)
+
+    def close(self) -> None:
+        """Disable cache hooks and release a persistent session; safe to call twice."""
+        if self._request_lock.locked():
+            raise RuntimeError("Cannot close Cache-DiT while a request is running.")
+        if self._enabled:
+            self.__exit__(None, None, None)
 
     def _reset_runtime_state(self) -> None:
         self._enabled = False
@@ -262,3 +335,40 @@ class CacheDiTSession:
                 )
             finally:
                 self._reset_runtime_state()
+
+
+class _PersistentCacheDiTRequest:
+    """Refresh and collect one request while keeping compiled hooks installed."""
+
+    def __init__(self, session: CacheDiTSession, num_steps: int) -> None:
+        self.session = session
+        self.num_steps = num_steps
+        self._owns_lock = False
+
+    def __enter__(self) -> CacheDiTSession:
+        if not self.session._request_lock.acquire(blocking=False):
+            raise RuntimeError("Compiled Cache-DiT does not support concurrent requests.")
+        self._owns_lock = True
+        try:
+            self.session.refresh(self.num_steps)
+        except BaseException:
+            self.session._request_lock.release()
+            self._owns_lock = False
+            raise
+        return self.session
+
+    def __exit__(self, exc_type: Any, exc: Any, traceback: Any) -> None:
+        del exc_type, exc, traceback
+        try:
+            try:
+                self.session.collect_stats()
+            except Exception as stats_error:
+                warnings.warn(
+                    f"Cache-DiT statistics could not be collected: {stats_error}",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
+        finally:
+            if self._owns_lock:
+                self.session._request_lock.release()
+                self._owns_lock = False

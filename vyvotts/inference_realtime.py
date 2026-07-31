@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import time
+import weakref
 from contextlib import nullcontext
 
 import torch
@@ -42,8 +43,6 @@ class RealtimeTTSInference(FlowMatchingTTSInference):
         prefer_ema: bool = True,
         max_reference_seconds: float = 30.0,
     ):
-        if compile_model and cache_mode == "cache_dit":
-            raise ValueError("compile_model and Cache-DiT turbo mode cannot be enabled together.")
         super().__init__(
             flow_model_path=flow_model_path,
             dacvae_model=dacvae_model,
@@ -65,8 +64,13 @@ class RealtimeTTSInference(FlowMatchingTTSInference):
             prefer_ema=prefer_ema,
             max_reference_seconds=max_reference_seconds,
         )
-        self.compile_model = compile_model
+        self.compile_model = False
+        self.compile_mode = compile_mode
         self.cache_mode = cache_mode
+        self._compiled_cache_session: CacheDiTSession | None = None
+        self._uncompiled_backbone: torch.nn.Module | None = None
+        self._uncompiled_decode = None
+        self._cache_finalizer: weakref.finalize | None = None
 
         if self.device.type == "cuda":
             torch.backends.cudnn.benchmark = True
@@ -77,28 +81,84 @@ class RealtimeTTSInference(FlowMatchingTTSInference):
             self._enable_compilation(compile_mode)
 
     def _enable_compilation(self, compile_mode: str) -> None:
-        """Enable the optional experimental TorchInductor path."""
-        print(f"\nCompiling models with torch.compile (mode={compile_mode})...")
-        original_model = self.flow_model
+        """Compile EchoDiT and the decoder after installing cache hooks when requested."""
+        print(f"\nPreparing EchoDiT and decoder for torch.compile (mode={compile_mode})...")
+        original_backbone = self.flow_model.dit
         original_decode = self._decode
+        cache_session = None
         try:
-            self.flow_model = torch.compile(self.flow_model, mode=compile_mode)
-            self._decode = torch.compile(self._decode, mode=compile_mode)
-            config = self.generation_profile("fast")
-            self.synthesize_fast(
-                "Compilation warmup.",
-                config=config,
-                duration=1.5,
-                return_timing=False,
+            backbone = original_backbone
+            if self.cache_mode == "cache_dit":
+                cache_session = CacheDiTSession(
+                    self.flow_model,
+                    num_steps=self.generation_profile("turbo").num_steps,
+                )
+                cache_session.__enter__()
+                set_compile_configs = getattr(cache_session.api, "set_compile_configs", None)
+                if not callable(set_compile_configs):
+                    raise RuntimeError(
+                        "The installed Cache-DiT version does not expose set_compile_configs()."
+                    )
+                set_compile_configs(
+                    cuda_graphs=compile_mode in ("reduce-overhead", "max-autotune"),
+                    use_fast_math=False,
+                )
+                backbone = cache_session.backbone
+
+            compiled_backbone = torch.compile(
+                backbone,
+                mode=compile_mode,
+                dynamic=False,
+            )
+            compiled_decode = torch.compile(
+                original_decode,
+                dynamic=False,
+                options={
+                    # Cache-DiT's coordinate-descent search is valuable for the
+                    # repeated DiT blocks but prohibitively expensive for the
+                    # convolutional decoder. Keep its fixed-shape CUDA Graph.
+                    "triton.cudagraphs": compile_mode != "max-autotune-no-cudagraphs",
+                    "coordinate_descent_tuning": False,
+                    "coordinate_descent_check_all_directions": False,
+                },
+            )
+            self.flow_model.dit = compiled_backbone
+            self._decode = compiled_decode
+            self._uncompiled_backbone = original_backbone
+            self._uncompiled_decode = original_decode
+            self._compiled_cache_session = cache_session
+            if cache_session is not None:
+                self._cache_finalizer = weakref.finalize(self, cache_session.close)
+            self.compile_model = True
+            print(
+                "  Compilation is lazy; warm up with the same text and duration shape used in production."
             )
         except Exception as exc:
-            self.flow_model = original_model
+            self.flow_model.dit = original_backbone
             self._decode = original_decode
+            if cache_session is not None:
+                cache_session.close()
             self.compile_model = False
             raise RuntimeError(
-                "torch.compile could not compile this model/codec combination. "
-                "Run without compile_model; eager FP32/TF32 is the supported path."
+                "torch.compile could not prepare the EchoDiT backbone. "
+                "Run without compile_model to use eager FP32/TF32."
             ) from exc
+
+    def close(self) -> None:
+        """Release persistent Cache-DiT hooks and restore eager modules."""
+        if self._compiled_cache_session is not None:
+            self._compiled_cache_session.close()
+        if self._uncompiled_backbone is not None:
+            self.flow_model.dit = self._uncompiled_backbone
+        if self._uncompiled_decode is not None:
+            self._decode = self._uncompiled_decode
+        if self._cache_finalizer is not None and self._cache_finalizer.alive:
+            self._cache_finalizer.detach()
+        self._compiled_cache_session = None
+        self._uncompiled_backbone = None
+        self._uncompiled_decode = None
+        self._cache_finalizer = None
+        self.compile_model = False
 
     @torch.no_grad()
     def synthesize_fast(
@@ -200,13 +260,19 @@ class RealtimeTTSInference(FlowMatchingTTSInference):
                 cfg_min_t=selected.cfg_min_t,
                 cfg_max_t=selected.cfg_max_t,
             )
-            if self.compile_model:
+            compiled_cache = getattr(self, "_compiled_cache_session", None)
+            if self.compile_model and compiled_cache is None:
                 raise RuntimeError(
-                    "Cache-DiT turbo mode cannot be combined with compile_model yet."
+                    "A compiled turbo request requires constructing RealtimeTTSInference with "
+                    "cache_mode='cache_dit' so hooks are installed before torch.compile."
                 )
-            cache_dit_context = CacheDiTSession(
-                self.flow_model,
-                num_steps=selected.num_steps,
+            cache_dit_context = (
+                compiled_cache.request(selected.num_steps)
+                if compiled_cache is not None
+                else CacheDiTSession(
+                    self.flow_model,
+                    num_steps=selected.num_steps,
+                )
             )
         elif effective_cache_mode != "none":
             raise ValueError("cache_mode must be 'none', 'cache_dit', 'fast', or 'ultra'.")

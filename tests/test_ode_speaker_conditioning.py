@@ -1,6 +1,7 @@
 """Speaker-reference propagation tests for every ODE solver."""
 
 import unittest
+from unittest.mock import patch
 
 import torch
 
@@ -147,6 +148,25 @@ class ODESpeakerConditioningTest(unittest.TestCase):
         )
 
         self.assertEqual(model.cfg_calls, 2)
+
+    def test_euler_does_not_extract_tensor_scalars_on_the_host(self):
+        with patch.object(
+            torch.Tensor,
+            "item",
+            side_effect=AssertionError("Euler must not synchronize through Tensor.item()"),
+        ):
+            result = ODESolver.sample(
+                model=RecordingModel(),
+                conditioning_ids=torch.ones(1, 2, dtype=torch.long),
+                num_steps=2,
+                latent_shape=(1, 2, 2),
+                solver="euler",
+                cfg_scale=1.0,
+                target_latent_std=1.0,
+                device=torch.device("cpu"),
+            )
+
+        self.assertEqual(tuple(result.shape), (1, 2, 2))
 
 
 if __name__ == "__main__":

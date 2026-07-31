@@ -122,9 +122,10 @@ class FlowMatchingEchoDiT(nn.Module):
         B = latents.shape[0]
         device = latents.device
 
-        # Create text mask (True = attend)
+        # ``None`` means every token is valid. Keeping that sentinel avoids
+        # materializing an all-True CUDA mask in every transformer block.
         if attention_mask is None:
-            text_mask = torch.ones(B, conditioning_ids.shape[1], dtype=torch.bool, device=device)
+            text_mask = None
         else:
             text_mask = attention_mask.bool()
 
@@ -165,12 +166,7 @@ class FlowMatchingEchoDiT(nn.Module):
                 )
             num_speaker_patches = speaker_latent.shape[2] // self.dit.speaker_patch_size
             if speaker_mask is None:
-                speaker_attention_mask = torch.ones(
-                    B,
-                    num_speaker_patches,
-                    dtype=torch.bool,
-                    device=device,
-                )
+                speaker_attention_mask = None
             else:
                 if speaker_mask.ndim != 2 or speaker_mask.shape[0] != B:
                     raise ValueError(
@@ -205,14 +201,7 @@ class FlowMatchingEchoDiT(nn.Module):
                 if self.use_speaker_conditioning
                 else torch.zeros(B, self.latent_size, self.speaker_patch_size, device=device)
             )
-            # Speaker mask: null_speaker has speaker_patch_size timesteps, which creates 1 patch
-            num_null_patches = self.speaker_patch_size // self.dit.speaker_patch_size
-            speaker_attention_mask = torch.ones(
-                B,
-                num_null_patches,
-                dtype=torch.bool,
-                device=device,
-            )
+            speaker_attention_mask = None
             kv_cache_speaker = self.dit.get_kv_cache_speaker(
                 null_speaker,
                 speaker_attention_mask,

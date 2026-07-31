@@ -242,6 +242,51 @@ class VoiceCloningTest(unittest.TestCase):
             ),
         )
 
+    def test_unmasked_inference_uses_none_as_the_all_valid_sentinel(self):
+        class FakeDiT(torch.nn.Module):
+            speaker_patch_size = 4
+
+            def __init__(self):
+                super().__init__()
+                self.text_mask = object()
+                self.speaker_mask = object()
+
+            def get_kv_cache_text(self, conditioning_ids, text_mask):
+                del conditioning_ids
+                self.text_mask = text_mask
+                return []
+
+            def get_kv_cache_speaker(self, speaker_latent, speaker_mask=None):
+                del speaker_latent
+                self.speaker_mask = speaker_mask
+                return []
+
+            def forward(self, **kwargs):
+                self.forward_text_mask = kwargs["text_mask"]
+                self.forward_speaker_mask = kwargs["speaker_mask"]
+                return torch.zeros_like(kwargs["x"])
+
+        model = FlowMatchingEchoDiT.__new__(FlowMatchingEchoDiT)
+        torch.nn.Module.__init__(model)
+        model.latent_size = 2
+        model.speaker_patch_size = 4
+        model.use_speaker_conditioning = False
+        model.cfg_dropout_text = 0.0
+        model.cfg_dropout_speaker = 0.0
+        model.dit = FakeDiT()
+        model.eval()
+
+        model(
+            latents=torch.zeros(1, 2, 2),
+            conditioning_ids=torch.ones(1, 2, dtype=torch.long),
+            timesteps=torch.zeros(1),
+        )
+
+        self.assertIsNone(model.dit.text_mask)
+        self.assertIsNone(model.dit.speaker_mask)
+        self.assertIsNone(model.dit.forward_text_mask)
+        self.assertIsNone(model.dit.forward_speaker_mask)
+
 
 if __name__ == "__main__":
     unittest.main()

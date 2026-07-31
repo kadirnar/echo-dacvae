@@ -4,14 +4,40 @@ import torch.nn.functional as F
 
 from vyvotts.kernels import flash_attention as _flash_attention
 
+_ROTARY_CACHE_LENGTH = 4096
 
-def precompute_freqs_cis(dim: int, end: int, theta: float = 10000.0) -> torch.Tensor:
+
+def precompute_freqs_cis(
+    dim: int,
+    end: int,
+    theta: float = 10000.0,
+    *,
+    device: torch.device | str | None = None,
+) -> torch.Tensor:
     """Precompute complex exponentials for RoPE."""
-    freqs = 1.0 / (theta ** (torch.arange(0, dim, 2)[: (dim // 2)] / dim))
-    t = torch.arange(end)
+    freqs = 1.0 / (
+        theta ** (torch.arange(0, dim, 2, device=device, dtype=torch.float32)[: (dim // 2)] / dim)
+    )
+    t = torch.arange(end, device=device, dtype=torch.float32)
     freqs = torch.outer(t, freqs)
     freqs_cis = torch.complex(torch.cos(freqs), torch.sin(freqs))
     return freqs_cis
+
+
+def _rotary_frequencies(module: nn.Module, end: int, device: torch.device) -> torch.Tensor:
+    """Return a device-resident RoPE slice, growing the non-persistent cache if needed."""
+    cache = module._rope_cache  # type: ignore[attr-defined]
+    if cache.device != device:
+        cache = cache.to(device)
+    if end > cache.shape[0]:
+        cache = precompute_freqs_cis(
+            module.head_dim,  # type: ignore[attr-defined]
+            max(end, cache.shape[0] * 2),
+            device=device,
+        )
+    if cache is not module._rope_cache:  # type: ignore[attr-defined]
+        module._rope_cache = cache  # type: ignore[attr-defined]
+    return cache[:end]
 
 
 def apply_rotary_emb(
@@ -28,19 +54,21 @@ def apply_rotary_emb(
 def get_timestep_embedding(
     timestep: torch.Tensor,
     embed_size: int,
+    frequencies: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Sinusoidal timestep embeddings for diffusion."""
     assert embed_size % 2 == 0
 
     half = embed_size // 2
 
-    freqs = 1000 * torch.exp(
-        -torch.log(torch.tensor(10000.0))
-        * torch.arange(start=0, end=half, dtype=torch.float32)
-        / half
-    ).to(timestep.device)
+    if frequencies is None:
+        frequencies = 1000 * torch.exp(
+            -torch.log(torch.tensor(10000.0, device=timestep.device))
+            * torch.arange(start=0, end=half, dtype=torch.float32, device=timestep.device)
+            / half
+        )
 
-    args = timestep[..., None] * freqs[None]
+    args = timestep[..., None] * frequencies[None]
     embedding = torch.cat([torch.cos(args), torch.sin(args)], dim=-1)
 
     return embedding.to(timestep.dtype)
@@ -174,8 +202,8 @@ class JointAttention(nn.Module):
     def forward(
         self,
         x: torch.Tensor,
-        text_mask: torch.Tensor,
-        speaker_mask: torch.Tensor,
+        text_mask: torch.Tensor | None,
+        speaker_mask: torch.Tensor | None,
         freqs_cis: torch.Tensor,
         kv_cache_text: tuple[torch.Tensor, torch.Tensor],
         kv_cache_speaker: tuple[torch.Tensor, torch.Tensor],
@@ -223,18 +251,12 @@ class JointAttention(nn.Module):
         xk_text, xv_text = kv_cache_text
         xk_speaker, xv_speaker = kv_cache_speaker
 
-        # Handle latent context (autoregressive past)
-        if kv_cache_latent is None or kv_cache_latent[0].shape[1] == 0:
-            xk_latent = torch.zeros(
-                (batch_size, 0, self.num_heads, xq.shape[-1]), device=x.device, dtype=x.dtype
-            )
-            xv_latent = torch.zeros(
-                (batch_size, 0, self.num_heads, xq.shape[-1]), device=x.device, dtype=x.dtype
-            )
-            latent_mask = torch.zeros((batch_size, 0), dtype=torch.bool, device=x.device)
-        else:
+        # Handle latent context (autoregressive past). The common TTS path has
+        # no latent prefix, so avoid allocating and concatenating empty tensors.
+        has_latent_cache = kv_cache_latent is not None and kv_cache_latent[0].shape[1] > 0
+        if has_latent_cache:
+            assert kv_cache_latent is not None
             xk_latent, xv_latent = kv_cache_latent
-            # Mask latent positions that are in the future
             latent_positions = (
                 torch.arange(xk_latent.shape[1], device=x.device, dtype=torch.long)
                 * self.speaker_patch_size
@@ -243,18 +265,37 @@ class JointAttention(nn.Module):
                 batch_size, xk_latent.shape[1]
             )
 
-        # Concatenate all K, V: self + latent + text + speaker
-        xk = torch.cat([xk_self, xk_latent, xk_text, xk_speaker], dim=1)
-        xv = torch.cat([xv_self, xv_latent, xv_text, xv_speaker], dim=1)
+        key_parts = [xk_self]
+        value_parts = [xv_self]
+        if has_latent_cache:
+            key_parts.append(xk_latent)
+            value_parts.append(xv_latent)
+        key_parts.extend((xk_text, xk_speaker))
+        value_parts.extend((xv_text, xv_speaker))
+        xk = torch.cat(key_parts, dim=1)
+        xv = torch.cat(value_parts, dim=1)
 
-        # Create masks
-        self_mask = torch.ones((batch_size, seq_len), dtype=torch.bool, device=x.device)
-        mask = torch.cat([self_mask, latent_mask, text_mask, speaker_mask], dim=1)
-
-        # Use FA3 when mask is all-True (common in inference), SDPA fallback otherwise
-        if mask.all():
+        # ``None`` is the all-valid sentinel. It avoids a GPU-to-CPU sync from
+        # ``mask.all()`` in every DiT block and lets SDPA choose its fused path.
+        if not has_latent_cache and text_mask is None and speaker_mask is None:
             output = _flash_attention(xq, xk, xv, attn_mask=None, is_causal=False)
         else:
+            mask_parts = [torch.ones((batch_size, seq_len), dtype=torch.bool, device=x.device)]
+            if has_latent_cache:
+                mask_parts.append(latent_mask)
+            mask_parts.append(
+                text_mask
+                if text_mask is not None
+                else torch.ones((batch_size, xk_text.shape[1]), dtype=torch.bool, device=x.device)
+            )
+            mask_parts.append(
+                speaker_mask
+                if speaker_mask is not None
+                else torch.ones(
+                    (batch_size, xk_speaker.shape[1]), dtype=torch.bool, device=x.device
+                )
+            )
+            mask = torch.cat(mask_parts, dim=1)
             mask = mask[:, None, None]  # [B, 1, 1, total_seq_len]
             output = F.scaled_dot_product_attention(
                 query=xq.transpose(1, 2),
@@ -446,8 +487,8 @@ class DiTBlock(nn.Module):
         self,
         x: torch.Tensor,
         cond_embed: torch.Tensor,
-        text_mask: torch.Tensor,
-        speaker_mask: torch.Tensor,
+        text_mask: torch.Tensor | None,
+        speaker_mask: torch.Tensor | None,
         freqs_cis: torch.Tensor,
         kv_cache_text: list[tuple[torch.Tensor, torch.Tensor]] | tuple[torch.Tensor, torch.Tensor],
         kv_cache_speaker: list[tuple[torch.Tensor, torch.Tensor]]
@@ -531,11 +572,16 @@ class TextEncoder(nn.Module):
             self.blocks.append(block)
 
         self.head_dim = model_size // num_heads
+        self.register_buffer(
+            "_rope_cache",
+            precompute_freqs_cis(self.head_dim, _ROTARY_CACHE_LENGTH),
+            persistent=False,
+        )
 
     def forward(self, input_ids: torch.Tensor, mask: torch.Tensor | None = None) -> torch.Tensor:
         x = self.text_embedding(input_ids)
 
-        freqs_cis = precompute_freqs_cis(self.head_dim, input_ids.shape[1]).to(x.device)
+        freqs_cis = _rotary_frequencies(self, input_ids.shape[1], x.device)
 
         for block in self.blocks:
             x = block(x, mask, freqs_cis)
@@ -577,6 +623,11 @@ class SpeakerEncoder(nn.Module):
             self.blocks.append(block)
 
         self.head_dim = model_size // num_heads
+        self.register_buffer(
+            "_rope_cache",
+            precompute_freqs_cis(self.head_dim, _ROTARY_CACHE_LENGTH),
+            persistent=False,
+        )
 
     def forward(
         self,
@@ -613,7 +664,7 @@ class SpeakerEncoder(nn.Module):
                 )
             mask = mask.to(device=x.device, dtype=torch.bool)
 
-        freqs_cis = precompute_freqs_cis(self.head_dim, x.shape[1]).to(x.device)
+        freqs_cis = _rotary_frequencies(self, x.shape[1], x.device)
 
         for block in self.blocks:
             x = block(x, mask, freqs_cis)
@@ -731,13 +782,29 @@ class EchoDiT(nn.Module):
         nn.init.zeros_(self.out_proj.bias)
 
         self.head_dim = model_size // num_heads
+        self.register_buffer(
+            "_rope_cache",
+            precompute_freqs_cis(self.head_dim, _ROTARY_CACHE_LENGTH),
+            persistent=False,
+        )
+        timestep_half = timestep_embed_size // 2
+        self.register_buffer(
+            "_timestep_frequencies",
+            1000
+            * torch.exp(
+                -torch.log(torch.tensor(10000.0))
+                * torch.arange(timestep_half, dtype=torch.float32)
+                / timestep_half
+            ),
+            persistent=False,
+        )
 
     def forward(
         self,
         x: torch.Tensor,  # [B, D, T] latents
         t: torch.Tensor,  # [B] timesteps
-        text_mask: torch.Tensor,
-        speaker_mask: torch.Tensor,
+        text_mask: torch.Tensor | None,
+        speaker_mask: torch.Tensor | None,
         kv_cache_text: list[tuple[torch.Tensor, torch.Tensor]],
         kv_cache_speaker: list[tuple[torch.Tensor, torch.Tensor]],
         start_pos: int | None = None,
@@ -766,12 +833,18 @@ class EchoDiT(nn.Module):
             start_pos = 0
 
         max_pos = start_pos + x.shape[1]
-        freqs_cis = precompute_freqs_cis(self.head_dim, max_pos).to(x.device)
+        freqs_cis = _rotary_frequencies(self, max_pos, x.device)
 
         # Note: speaker_mask is already at patch level (created in flow_matching.py)
 
         # Timestep conditioning
-        cond_embed = self.cond_module(get_timestep_embedding(t, self.timestep_embed_size))
+        cond_embed = self.cond_module(
+            get_timestep_embedding(
+                t,
+                self.timestep_embed_size,
+                self._timestep_frequencies,
+            )
+        )
         cond_embed = cond_embed[:, None]  # [B, 1, 3*model_size]
 
         # Project input
@@ -830,7 +903,7 @@ class EchoDiT(nn.Module):
 
         seq_len = latent_state.shape[1]
         max_pos = seq_len * self.speaker_patch_size
-        freqs_cis = precompute_freqs_cis(self.head_dim, max_pos).to(latent_state.device)
+        freqs_cis = _rotary_frequencies(self, max_pos, latent_state.device)
         positions = torch.arange(seq_len, device=latent_state.device) * self.speaker_patch_size
         freqs_latent = freqs_cis[positions]
 

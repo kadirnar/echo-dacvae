@@ -90,6 +90,7 @@ def run_benchmark(
     runs: int = 30,
     seed: int = 1234,
     compile_model: bool = False,
+    compile_mode: str = "reduce-overhead",
     base_weights: bool = False,
     cache_mode: str | None = None,
     output: str | Path = "benchmark_results.json",
@@ -166,7 +167,8 @@ def run_benchmark(
         dacvae_backend=dacvae_backend,
         device=device,
         compile_model=compile_model,
-        cache_mode=cache_mode,
+        compile_mode=compile_mode,
+        cache_mode=effective_cache_mode,
         prefer_ema=not base_weights,
     )
     effective_cfg = tts._effective_cfg(
@@ -332,6 +334,7 @@ def run_benchmark(
             "target_latent_std": config.target_latent_std,
             "prefer_ema": not base_weights,
             "compile_model": compile_model,
+            "compile_mode": compile_mode if compile_model else None,
             "cache_mode": effective_cache_mode,
             "warmup_runs": warmup_runs,
             "measured_runs": runs,
@@ -376,4 +379,5 @@ def run_benchmark(
     print(f"Results saved to {output_path}")
     print(f"TTFT median: {summary['ttft']['median_s']:.6f}s")
     print(f"TTFA median: {summary['ttfa']['median_s']:.6f}s")
+    tts.close()
     return result

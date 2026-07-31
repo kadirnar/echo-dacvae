@@ -141,7 +141,9 @@ class ODESolver:
         if solver == "euler":
             # Optimized Euler: pre-computed timesteps with SCM-based step skipping
             for i in iterator:
-                t = timesteps[i].item()
+                # Keep the CFG decision on the host. Calling ``.item()`` on the
+                # CUDA timestep here serialized every solver step with the CPU.
+                t = i * dt
                 t_tensor = timesteps[i].unsqueeze(0).expand(batch_size)
 
                 apply_cfg = cfg_min_t <= t <= cfg_max_t and cfg_scale != 1.0
@@ -254,7 +256,13 @@ class ODESolver:
         # Rescale latents
         if target_latent_std is not None and target_latent_std > 0:
             current_std = x.std()
-            if current_std > 1e-6:
-                x = x * (target_latent_std / current_std)
+            # Preserve the zero-variance behavior without converting a CUDA
+            # boolean to a Python bool (which would force a device sync).
+            scale = torch.where(
+                current_std > 1e-6,
+                target_latent_std / current_std.clamp_min(1e-6),
+                torch.ones_like(current_std),
+            )
+            x = x * scale
 
         return x
