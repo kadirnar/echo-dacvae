@@ -47,6 +47,17 @@ class RealtimeTimingTest(unittest.TestCase):
         tts._decode = lambda latents: torch.zeros(1, 1, latents.shape[-1] * 4)
         return tts
 
+    def test_context_manager_returns_and_closes_runtime(self):
+        tts = self.create_runtime()
+
+        with patch.object(tts, "close") as close:
+            with self.assertRaisesRegex(RuntimeError, "generation failed"):
+                with tts as entered:
+                    self.assertIs(entered, tts)
+                    raise RuntimeError("generation failed")
+
+        close.assert_called_once_with()
+
     def test_reports_first_step_and_first_audio(self):
         tts = self.create_runtime()
         tts.cache_mode = "none"

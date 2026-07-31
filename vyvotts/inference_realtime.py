@@ -5,6 +5,7 @@ from __future__ import annotations
 import time
 import weakref
 from contextlib import nullcontext
+from types import TracebackType
 
 import torch
 
@@ -159,6 +160,19 @@ class RealtimeTTSInference(FlowMatchingTTSInference):
         self._uncompiled_decode = None
         self._cache_finalizer = None
         self.compile_model = False
+
+    def __enter__(self) -> RealtimeTTSInference:
+        """Return this runtime for use as a context manager."""
+        return self
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_value: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> None:
+        """Release persistent optimization hooks when leaving the context."""
+        self.close()
 
     @torch.no_grad()
     def synthesize_fast(
