@@ -36,19 +36,35 @@ on the tested RTX 4090. Compilation is lazy, so warm up each production shape.
 
 ## Performance
 
-RTX 4090, PyTorch 2.8, CUDA 12.8, fast DACVAE, 16 Euler steps, 10 runs after
-three warmups, and fixed 10-second English output.
+Fast DACVAE, 16 Euler steps, three warmups, 10 measured runs, and fixed
+10-second English output.
 
-| Runtime | TTFT median / P95 | TTFA median / P95 | Speedup |
+### RTX 4090
+
+PyTorch 2.8 and CUDA 12.8.
+
+| Optimization stage | TTFT | TTFA | Speedup |
 | --- | ---: | ---: | ---: |
-| Initial Cache-DiT eager | 96.72 / 115.79 ms | 1258.59 / 1297.74 ms | 1.00x |
-| CPU-sync optimized eager | 62.97 / 65.36 ms | 961.60 / 993.64 ms | 1.31x |
-| Compiled Cache-DiT + CUDA Graphs | 29.86 / 30.41 ms | 468.43 / 478.71 ms | 2.69x |
-| Compiled fused CFG, no cache | 28.12 / 28.48 ms | 373.67 / 383.32 ms | 3.37x |
-| + conditioning KV reuse | **28.02 / 28.13 ms** | **253.35 / 253.50 ms** | **4.97x** |
+| Initial Cache-DiT eager | 96.72 ms | 1258.59 ms | 1.00x |
+| CPU-sync optimized eager | 62.97 ms | 961.60 ms | 1.31x |
+| Compiled Cache-DiT + CUDA Graphs | 29.86 ms | 468.43 ms | 2.69x |
+| Compiled fused CFG, no cache | 28.12 ms | 373.67 ms | 3.37x |
+| + conditioning KV reuse | 28.02 ms | 253.35 ms | 4.97x |
 
-The optimized path generates 10 seconds of audio in 0.253 seconds, or 39.47x
-faster than real time. Generation is non-streaming; TTFA is the complete audio.
+### RTX 5070 Ti
+
+PyTorch 2.13 and CUDA 13.0.
+
+| Optimization stage | TTFT | TTFA | Speedup |
+| --- | ---: | ---: | ---: |
+| Initial Cache-DiT eager | 47.03 ms | 758.48 ms | 1.00x |
+| CPU-sync optimized eager | 44.94 ms | 730.21 ms | 1.04x |
+| Compiled Cache-DiT + CUDA Graphs | 28.63 ms | 410.07 ms | 1.85x |
+| Compiled fused CFG, no cache | 27.58 ms | 361.35 ms | 2.10x |
+| + conditioning KV reuse | 28.26 ms | 329.42 ms | 2.30x |
+| All optimizations, Cache-DiT retained | 29.03 ms | 339.29 ms | 2.24x |
+
+Generation is non-streaming; TTFA is the complete audio.
 
 ## Notes
 
