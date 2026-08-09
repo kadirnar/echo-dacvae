@@ -9,7 +9,7 @@
 dacvae_model: "facebook/dacvae-watermarked"
 dacvae_backend: "bundled"  # "bundled", "fast", or "auto"
 dacvae_latent_dim: 128  # Actual DACVAE latent dimension (verified from data)
-dacvae_sample_rate: 48000
+dacvae_sample_rate: 44100  # Documentation only; loaded checkpoint metadata is authoritative
 
 # EchoDiT Main Model (~1B parameters)
 model_preset: "xlarge"    # tiny, small, medium, large, or xlarge
@@ -47,7 +47,7 @@ adaln_rank: 128            # Low-rank AdaLN rank (for efficiency)
 norm_eps: 1.0e-6           # Normalization epsilon
 
 # Flow Matching Configuration
-flow_sigma_min: 1.0e-4     # Minimum noise for stability
+flow_sigma_min: 1.0e-4     # Legacy config field; unused by the current straight flow path
 cfg_dropout: 0.1           # Joint classifier-free guidance dropout (legacy)
 cfg_dropout_text: 0.1      # Independent text dropout (EchoTTS: 10%)
 cfg_dropout_speaker: 0.1   # Independent speaker dropout (EchoTTS: 10%)

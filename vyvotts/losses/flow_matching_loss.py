@@ -60,34 +60,25 @@ def sample_stratified_logit_normal(
     Returns:
         Samples in (0, 1)
     """
-    # Determine how many samples per stratum
-    samples_per_stratum = batch_size // num_strata
-    remainder = batch_size % num_strata
+    if batch_size <= 0:
+        raise ValueError("batch_size must be positive")
+    if num_strata <= 0:
+        raise ValueError("num_strata must be positive")
+    if scale < 0:
+        raise ValueError("scale must be non-negative")
 
-    all_samples = []
+    # Stratify the *CDF probabilities*, then map them through the inverse normal
+    # CDF. Applying logit to the probabilities would collapse to a uniform
+    # distribution when loc=0 and scale=1 instead of producing logit-normal
+    # samples.
+    effective_strata = min(batch_size, num_strata)
+    stratum_ids = torch.arange(batch_size, device=device) % effective_strata
+    probabilities = (stratum_ids + torch.rand(batch_size, device=device)) / effective_strata
+    probabilities = probabilities.clamp(eps, 1.0 - eps)
+    normal_samples = (2.0**0.5) * torch.erfinv(2.0 * probabilities - 1.0)
+    t = torch.sigmoid(normal_samples * scale + loc).clamp(eps, 1.0 - eps)
 
-    for i in range(num_strata):
-        n_samples = samples_per_stratum + (1 if i < remainder else 0)
-        if n_samples == 0:
-            continue
-
-        # Stratum boundaries in logit space
-        low = i / num_strata
-        high = (i + 1) / num_strata
-
-        # Sample uniformly within stratum, then apply logit-normal transform
-        u_uniform = torch.rand(n_samples, device=device) * (high - low) + low
-        # Convert to normal space via inverse sigmoid (logit)
-        u_normal = torch.logit(u_uniform.clamp(eps, 1.0 - eps))
-        # Apply scale and loc
-        u_scaled = u_normal * scale + loc
-        # Back to [0, 1] via sigmoid
-        t = torch.sigmoid(u_scaled)
-        t = t.clamp(eps, 1.0 - eps)
-        all_samples.append(t)
-
-    # Concatenate and shuffle
-    t = torch.cat(all_samples, dim=0)
+    # Shuffle so batch position is independent of the selected stratum.
     perm = torch.randperm(t.shape[0], device=device)
     return t[perm]
 
@@ -104,7 +95,7 @@ class FlowMatchingLoss(nn.Module):
     - Loss: MSE(model(x_t, t, cond), v)
 
     Args:
-        sigma_min: Minimum noise level for numerical stability
+        sigma_min: Legacy compatibility field; unused by the straight interpolation path
         velocity_weighted: Whether to weight loss by velocity magnitude
         timestep_distribution: "uniform", "logit_normal", or "stratified_logit_normal"
         logit_normal_loc: Mean for logit-normal distribution
@@ -158,6 +149,13 @@ class FlowMatchingLoss(nn.Module):
         """
         B, D, T = latents.shape
         device = latents.device
+        if latent_mask is not None:
+            expected_shape = (B, T)
+            if tuple(latent_mask.shape) != expected_shape:
+                raise ValueError(
+                    f"latent_mask must have shape {expected_shape}; got {tuple(latent_mask.shape)}."
+                )
+            latent_mask = latent_mask.to(device=device, dtype=torch.bool)
 
         # Sample timesteps based on distribution
         if self.timestep_distribution == "uniform":
@@ -191,16 +189,19 @@ class FlowMatchingLoss(nn.Module):
         v_target = x_1 - x_0
 
         # Model prediction (use keyword arguments)
-        v_pred = model(
-            latents=x_t,
-            conditioning_ids=conditioning_ids,
-            timesteps=t,
-            attention_mask=conditioning_mask,
-            speaker_latent=speaker_latent,
-            speaker_mask=speaker_mask,
-            language_ids=language_ids,
-            use_cfg_dropout=True,
-        )
+        model_kwargs = {
+            "latents": x_t,
+            "conditioning_ids": conditioning_ids,
+            "timesteps": t,
+            "attention_mask": conditioning_mask,
+            "speaker_latent": speaker_latent,
+            "speaker_mask": speaker_mask,
+            "language_ids": language_ids,
+            "use_cfg_dropout": True,
+        }
+        if latent_mask is not None:
+            model_kwargs["latent_mask"] = latent_mask
+        v_pred = model(**model_kwargs)
 
         # Compute MSE loss
         loss = F.mse_loss(v_pred, v_target, reduction="none")

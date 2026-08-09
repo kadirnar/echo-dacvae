@@ -323,6 +323,7 @@ class FlowMatchingEchoDiT(nn.Module):
         latents: torch.Tensor,
         timesteps: torch.Tensor,
         conditioning: PreparedConditioning,
+        latent_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Evaluate the velocity field with precomputed conditioning caches."""
         return self.dit(
@@ -334,6 +335,7 @@ class FlowMatchingEchoDiT(nn.Module):
             kv_cache_speaker=conditioning.kv_cache_speaker,
             start_pos=None,
             kv_cache_latent=None,
+            latent_mask=latent_mask,
         )
 
     def prepare_fused_cfg_conditioning(
@@ -493,6 +495,7 @@ class FlowMatchingEchoDiT(nn.Module):
         use_cfg_dropout: bool = True,
         speaker_mask: torch.Tensor | None = None,  # [B, T_speaker] or [B, L_speaker]
         language_ids: torch.Tensor | None = None,  # [B] target-language IDs
+        latent_mask: torch.Tensor | None = None,  # [B, T]
     ) -> torch.Tensor:
         """
         Forward pass for training.
@@ -506,6 +509,7 @@ class FlowMatchingEchoDiT(nn.Module):
             use_cfg_dropout: Whether to apply CFG dropout
             speaker_mask: Valid speaker frames or patches (optional)
             language_ids: Stable target-language IDs (optional for legacy English)
+            latent_mask: Valid target-latent positions for padded training batches
 
         Returns:
             Predicted velocity [B, latent_size, T]
@@ -561,7 +565,7 @@ class FlowMatchingEchoDiT(nn.Module):
             speaker_mask,
             language_ids,
         )
-        return self.forward_prepared(latents, timesteps, conditioning)
+        return self.forward_prepared(latents, timesteps, conditioning, latent_mask)
 
     def forward_with_cfg(
         self,

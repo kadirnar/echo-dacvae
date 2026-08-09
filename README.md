@@ -103,6 +103,26 @@ Checkpoint tensor shapes must match the selected preset. A name does not
 convert existing `xlarge` weights into a smaller model. Custom configurations
 remain supported by specifying every architecture field explicitly.
 
+### Architecture review and next experiments
+
+The current model predicts the complete utterance as 128-dimensional continuous
+DACVAE latents with global bidirectional attention. The official DACVAE default
+uses a 44.1 kHz sample rate and a 512-sample hop (about 86 latent frames per
+second), and its encoder samples from the VAE posterior. Output length is
+currently estimated from character count unless the caller supplies a duration.
+
+These are training-design choices, not just inference settings. Current systems
+provide useful experiment directions: [Irodori-TTS](https://github.com/Aratako/Irodori-TTS)
+uses smaller deterministic codec latents and a learned duration predictor;
+[LongCat-AudioDiT](https://arxiv.org/abs/2603.29339) reports that codec
+reconstruction quality alone does not select the best downstream TTS latent;
+[F5-TTS](https://arxiv.org/abs/2410.06885) trains an explicit text/speech
+alignment path; and streaming systems such as
+[CosyVoice 2](https://arxiv.org/abs/2412.10117) use causal or chunk-aware
+generation. Vyvo should compare those choices with newly trained, versioned
+checkpoints. Existing weights must retain their original codec distribution,
+duration behavior, and non-streaming capability declaration.
+
 ## Multilingual checkpoints
 
 Vyvo Turbo now has a stable language registry and carries language IDs through

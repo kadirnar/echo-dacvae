@@ -117,27 +117,26 @@ Remaining acceptance criteria:
 
 ## Current Cycle
 
-- Cycle 3 hypothesis: a central validated model-preset registry and one environment-derived
-  distributed process contract will make scratch/model-scale configuration and multi-GPU setup
-  testable without changing checkpoint semantics.
-- Baseline: 25 focused configuration, training-helper, packaging, and lazy-import tests pass. The
-  scratch trainer can inspect `torch.distributed` before `Trainer` initializes it, causing every
-  launched process to temporarily report world size one and allowing validation DACVAE allocation
-  on the wrong device. Five size presets are not available, and the packaged DDP Accelerate files
-  contain unrelated FSDP transformer-class settings even though FSDP is disabled in training.
-- Result: packaged `tiny`, `small`, `medium`, `large`, and `xlarge` presets validate every main,
-  text, and speaker attention dimension and can construct matching inference runtimes. Scratch and
-  fine-tuning configs resolve the same registry and reject silent shape conflicts. One torchrun
-  process contract now selects `LOCAL_RANK` before model/codec allocation, distinguishes global
-  rank-zero work, and serves scratch training, fine-tuning, standard preparation, fine-tuning
-  preparation, and Emilia preparation. Dataset shards are deterministic and disjoint, speaker
-  references remain seeded, and Emilia applies `max_samples` globally. Packaged launch configs now
-  describe the implemented DDP path without unrelated FSDP settings. The cycle closes with 136
-  passing tests, two optional Cache-DiT skips, clean Ruff lint/format checks, a successful editable
-  development install, and verified source/wheel builds containing the packaged preset registry.
-- Stop condition: genuine streaming requires a new trained blockwise/incremental checkpoint and a
-  quality-versus-latency evaluation. Selecting that checkpoint architecture and evaluator/threshold
-  policy requires human direction before the G6 serving and 50-client load work can be claimed.
+- Cycle 4 hypothesis: comparing the implemented continuous-latent global-flow architecture with
+  current official TTS implementations will expose correctness fixes that are safe for existing
+  weights and distinguish them from experiments that require a newly trained checkpoint.
+- Baseline: 30 focused training, collation, DACVAE-loading, and speaker-conditioning tests pass.
+  Stratified timestep sampling applies a logit transform to uniform CDF values, which reduces to a
+  uniform distribution at the default parameters instead of a logit-normal distribution. The loss
+  masks padded latent frames only after inference through EchoDiT, so valid queries can attend to
+  padded noisy keys. Output length is a character-rate heuristic, DACVAE encoding samples the VAE
+  posterior, and the bundled 128-dimensional codec produces about 86 latent frames per second.
+- Result: stratified sampling now uses the inverse normal CDF, and target latent masks
+  propagate from the collator through the flow loss into every EchoDiT joint-attention block. Five
+  deterministic regression areas cover the sampler, argument validation, mask propagation,
+  padded-key isolation, and invalid mask shapes. The all-valid inference path retains its
+  mask-free fused attention behavior and no parameter names or shapes changed. The cycle closes
+  with 142 passing tests, two optional Cache-DiT skips, clean Ruff lint/format checks, a successful
+  editable development install, and verified source/wheel builds.
+- Stop condition: learned duration/alignment, deterministic codec encoding, a lower-rate/lower-width
+  codec, and blockwise streaming all alter the training distribution or checkpoint architecture.
+  They must be introduced as versioned experiments and evaluated with newly trained weights, not
+  presented as capabilities of the existing checkpoint.
 
 ## Research Log
 
@@ -153,6 +152,11 @@ Remaining acceptance criteria:
 | 2026-08-10 | What rank identifies a GPU process in a multi-node DDP launch? | [PyTorch multi-node DDP tutorial](https://docs.pytorch.org/tutorials/intermediate/ddp_series_multinode.html) | `torchrun` supplies `LOCAL_RANK` per process; select that CUDA device before allocating the model or codec and keep global `RANK` separate for main-process work. | Implemented and contract tested; CUDA smoke run pending |
 | 2026-08-10 | Can the current global flow model become genuinely streaming by slicing decoded output? | [StreamFlow](https://arxiv.org/abs/2506.23986) | No. The paper identifies the global receptive field as the streaming obstacle and trains block-wise guided attention. Treat decoder chunking or post-hoc waveform slicing as transport behavior, not model streaming. | Architecture experiment deferred; acceptance criterion recorded |
 | 2026-08-10 | How should 50-client single-GPU capacity be established? | [NVIDIA Triton dynamic batching guide](https://docs.nvidia.com/deeplearning/triton-inference-server/user-guide/docs/user_guide/optimization.html) | Dynamic batching can improve concurrent throughput, but batch size/delay must be tuned and measured against the latency budget with a load tool. Record queueing separately from compute. | Serving layer and load benchmark pending |
+| 2026-08-10 | Does the bundled waveform codec produce deterministic training targets? | [Meta DACVAE repository](https://github.com/facebookresearch/dacvae) | No. The official continuous VAE path samples `mean + noise * std`; the bundled source retains that behavior. Posterior-mean encoding is a useful experiment, but changing it silently would alter both target and reference distributions for checkpoints trained on samples. | Risk recorded; explicit codec-encoding metadata needed before adoption |
+| 2026-08-10 | How does the closest current Echo-style implementation handle duration, codec latents, and padding? | [Irodori-TTS repository](https://github.com/Aratako/Irodori-TTS) | The current implementation uses a 32-dimensional codec, deterministic posterior-mean encoding, an integrated duration predictor, inverse-normal-CDF timestep stratification, and the target latent mask inside joint attention. Adopt the two checkpoint-compatible correctness fixes; treat the other choices as new-training experiments. | Sampler and attention masking implemented and regression tested |
+| 2026-08-10 | Is codec reconstruction quality alone enough to choose a TTS latent space? | [LongCat-AudioDiT](https://arxiv.org/abs/2603.29339) | No. Its ablations report that the best reconstruction codec was not the best downstream TTS interface, and favor a smaller, lower-rate VAE latent in that system. Benchmark Vyvo's 128-dimensional, approximately 86-Hz representation against smaller/lower-rate alternatives instead of assuming codec fidelity transfers to TTS quality. | Versioned codec ablation pending |
+| 2026-08-10 | What handles alignment and output length in a strong non-autoregressive flow model? | [F5-TTS](https://arxiv.org/abs/2410.06885) | F5-TTS pads text to the speech sequence and refines it with a ConvNeXt text module; its published system is trained for the alignment behavior. Vyvo currently has neither learned duration nor an equivalent alignment mechanism, so the character-rate duration heuristic is a multilingual quality risk. | Learned duration/alignment experiment pending |
+| 2026-08-10 | What architectural work appears in systems that emit audio incrementally? | [CosyVoice 2](https://arxiv.org/abs/2412.10117) and [Qwen3-TTS](https://arxiv.org/abs/2601.15621) | Current streaming systems use causal/chunk-aware generation and a causal or streaming codec/tokenizer path. This supports the existing stop condition: a globally bidirectional ODE followed by whole-utterance DACVAE decode cannot meet the first-playable-packet criterion through serving changes alone. | New blockwise/causal checkpoint design pending |
 
 ## Decision Log
 
@@ -168,6 +172,10 @@ Remaining acceptance criteria:
 | 2026-08-10 | Do not call post-hoc waveform slicing model streaming | Current global-flow integration completes before decode; real streaming needs a trained incremental/blockwise receptive field | A streaming architecture passes first-packet and quality evaluation |
 | 2026-08-10 | Treat 50-user/100-ms performance as a measured SLA | Concurrency, queueing, GPU, checkpoint, duration, and percentile determine the result | A reproducible load benchmark passes on named hardware |
 | 2026-08-10 | Keep improvement cycles reviewable and bounded | Reproducibility and safety require evidence-based changes | Never for unattended publishing |
+| 2026-08-10 | Mask padded target latents inside joint attention | Loss-only masking does not stop valid queries from attending to padded noise; the change adds no weights and preserves the all-valid inference path | A model adopts a different packed-sequence attention design |
+| 2026-08-10 | Correct stratified logit-normal sampling with the inverse normal CDF | The previous logit/sigmoid transform produced the wrong default distribution; the corrected method matches the intended objective and the closest current implementation | A different timestep distribution is selected by experiment |
+| 2026-08-10 | Keep sampled DACVAE encoding as the compatibility default for now | Posterior-mean encoding changes the learned target/reference distribution and is not described by current checkpoint metadata | A versioned codec-encoding contract and controlled scratch-training comparison are ready |
+| 2026-08-10 | Add learned duration/alignment only in a new checkpoint architecture | Character-count duration is weak across scripts, but a predictor adds trained state and cannot be retrofitted truthfully into legacy weights | A versioned model revision and multilingual duration evaluation are approved |
 
 ## Risks and Open Questions
 
@@ -185,3 +193,12 @@ Remaining acceptance criteria:
   not be introduced as an inference-only compatibility shim.
 - Existing RTX timing tables are single-request measurements, not evidence for 50 concurrent
   users or sub-100 ms first audio. No serving SLA is currently demonstrated.
+- Output duration is estimated from Unicode character count and a fixed characters-per-second
+  rate. It is not learned from audio/text alignment and is especially fragile across writing
+  systems, speaking rates, and code-switched text.
+- The bundled codec uses 128-dimensional stochastic latents at roughly 86 frames per second. That
+  long continuous sequence raises global attention and ODE cost; reconstruction quality alone does
+  not establish that it is the best TTS representation.
+- `flow_sigma_min` is stored by `FlowMatchingLoss` but is not used by the implemented straight
+  rectified-flow path. Its configuration comment is misleading and should be deprecated or given
+  defined semantics in a separately reviewed objective change.

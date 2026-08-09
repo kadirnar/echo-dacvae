@@ -141,7 +141,7 @@ validation_solver: "heun"
 # Flow Matching
 # ============================================================================
 
-flow_sigma_min: 1.0e-4
+flow_sigma_min: 1.0e-4  # Legacy config field; unused by the current straight flow path
 flow_velocity_weighted: false
 
 # ============================================================================

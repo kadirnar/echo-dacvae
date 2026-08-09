@@ -209,6 +209,7 @@ class JointAttention(nn.Module):
         kv_cache_speaker: tuple[torch.Tensor, torch.Tensor],
         start_pos: int | None = None,
         kv_cache_latent: tuple[torch.Tensor, torch.Tensor] | None = None,
+        self_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """
         Forward pass with joint attention.
@@ -222,6 +223,7 @@ class JointAttention(nn.Module):
             kv_cache_speaker: Cached speaker K, V
             start_pos: Starting position for autoregressive generation
             kv_cache_latent: Cached latent K, V (for autoregressive)
+            self_mask: Valid positions in the current latent sequence [B, T]
 
         Returns:
             Attention output [B, T, D]
@@ -277,10 +279,29 @@ class JointAttention(nn.Module):
 
         # ``None`` is the all-valid sentinel. It avoids a GPU-to-CPU sync from
         # ``mask.all()`` in every DiT block and lets SDPA choose its fused path.
-        if not has_latent_cache and text_mask is None and speaker_mask is None:
+        if (
+            self_mask is None
+            and not has_latent_cache
+            and text_mask is None
+            and speaker_mask is None
+        ):
             output = _flash_attention(xq, xk, xv, attn_mask=None, is_causal=False)
         else:
-            mask_parts = [torch.ones((batch_size, seq_len), dtype=torch.bool, device=x.device)]
+            if self_mask is None:
+                self_mask = torch.ones(
+                    (batch_size, seq_len),
+                    dtype=torch.bool,
+                    device=x.device,
+                )
+            elif tuple(self_mask.shape) != (batch_size, seq_len):
+                raise ValueError(
+                    "Latent mask must have shape "
+                    f"{(batch_size, seq_len)}; got {tuple(self_mask.shape)}."
+                )
+            else:
+                self_mask = self_mask.to(device=x.device, dtype=torch.bool)
+
+            mask_parts = [self_mask]
             if has_latent_cache:
                 mask_parts.append(latent_mask)
             mask_parts.append(
@@ -499,6 +520,7 @@ class DiTBlock(nn.Module):
         | None,
         *,
         hidden_states: torch.Tensor | None = None,
+        latent_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Run one layer using its own entries from the shared KV caches.
 
@@ -527,6 +549,9 @@ class DiTBlock(nn.Module):
 
         # Attention with AdaLN
         x_norm, attention_gate = self.attention_adaln(x, cond_embed)
+        attention_kwargs = {}
+        if latent_mask is not None:
+            attention_kwargs["self_mask"] = latent_mask
         x = x + attention_gate * self.attention(
             x_norm,
             text_mask,
@@ -536,6 +561,7 @@ class DiTBlock(nn.Module):
             layer_kv_speaker,
             start_pos,
             layer_kv_latent,
+            **attention_kwargs,
         )
 
         # MLP with AdaLN
@@ -830,6 +856,7 @@ class EchoDiT(nn.Module):
         kv_cache_speaker: list[tuple[torch.Tensor, torch.Tensor]],
         start_pos: int | None = None,
         kv_cache_latent: list[tuple[torch.Tensor, torch.Tensor]] | None = None,
+        latent_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """
         Forward pass.
@@ -843,6 +870,7 @@ class EchoDiT(nn.Module):
             kv_cache_speaker: List of (K, V) for each layer
             start_pos: Starting position (for autoregressive)
             kv_cache_latent: List of (K, V) for latent context
+            latent_mask: Valid positions in the current latent sequence [B, T]
 
         Returns:
             Predicted velocity [B, latent_size, T]
@@ -871,10 +899,17 @@ class EchoDiT(nn.Module):
         # Project input
         x = self.in_proj(x)
 
+        if latent_mask is not None:
+            expected_shape = (x.shape[0], x.shape[1])
+            if tuple(latent_mask.shape) != expected_shape:
+                raise ValueError(
+                    f"Latent mask must have shape {expected_shape}; got {tuple(latent_mask.shape)}."
+                )
+            latent_mask = latent_mask.to(device=x.device, dtype=torch.bool)
+
         # Apply DiT blocks
         for block in self.blocks:
-            x = block(
-                x,
+            block_kwargs = dict(
                 cond_embed=cond_embed,
                 text_mask=text_mask,
                 speaker_mask=speaker_mask,
@@ -884,6 +919,9 @@ class EchoDiT(nn.Module):
                 start_pos=start_pos,
                 kv_cache_latent=kv_cache_latent,
             )
+            if latent_mask is not None:
+                block_kwargs["latent_mask"] = latent_mask
+            x = block(x, **block_kwargs)
 
         # Output projection
         x = self.out_norm(x)
