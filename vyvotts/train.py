@@ -1,14 +1,19 @@
 import os
 
 import torch
+import torch.distributed as dist
 from huggingface_hub import HfApi, snapshot_download
 
 from vyvotts.dacvae import load_dacvae
 from vyvotts.dataset.data_collator import FlowMatchingDataCollator
+from vyvotts.distributed import cleanup_distributed, initialize_distributed
 from vyvotts.losses.flow_matching_loss import FlowMatchingLoss
+from vyvotts.model_presets import resolve_model_architecture
 from vyvotts.models.flow_matching import create_flow_matching_echodit
 from vyvotts.training_utils import (
     freeze_layers,
+    resolve_language_training_options,
+    resolve_reference_language_training_options,
     resolve_speaker_training_options,
     validate_tts_dataset,
 )
@@ -37,7 +42,7 @@ class EchoDiTTrainer(Trainer):
 
     Handles:
     - TTS training with flow matching loss
-    - FSDP distributed training
+    - DDP distributed training through torchrun/Transformers Trainer
     - Gradient checkpointing for memory efficiency
     """
 
@@ -90,6 +95,7 @@ class EchoDiTTrainer(Trainer):
         latent_mask = inputs.get("latent_mask", None)
         speaker_latent = inputs.get("speaker_latents", None)
         speaker_mask = inputs.get("speaker_mask", None)
+        language_ids = inputs.get("language_ids", None)
 
         loss = self.flow_loss_fn(
             model=model,
@@ -99,6 +105,7 @@ class EchoDiTTrainer(Trainer):
             latent_mask=latent_mask,
             speaker_latent=speaker_latent,
             speaker_mask=speaker_mask,
+            language_ids=language_ids,
         )
 
         # Log flow loss to wandb (only if wandb is initialized by Trainer)
@@ -118,14 +125,12 @@ class EchoDiTTrainer(Trainer):
         if output_dir is None:
             output_dir = self.args.output_dir
 
-        import torch.distributed as dist
-
         # Save flow model
         flow_model_dir = os.path.join(output_dir, "flow_model")
         os.makedirs(flow_model_dir, exist_ok=True)
 
         # For DDP, only save on rank 0
-        if not dist.is_initialized() or dist.get_rank() == 0:
+        if self.is_world_process_zero():
             # Get the underlying model (unwrap DDP if needed)
             model_to_save = (
                 self.flow_model.module if hasattr(self.flow_model, "module") else self.flow_model
@@ -167,50 +172,45 @@ def train(
     print("EchoDiT Flow Matching TTS Training")
     print("=" * 80)
 
-    # Note: wandb initialization is handled by Trainer with report_to="wandb"
-    # Note: Distributed training is handled by Trainer when launched with torchrun
+    # torchrun sets LOCAL_RANK/RANK/WORLD_SIZE. Select the local device before
+    # allocating a model or validation DACVAE, then let Trainer wrap the model.
+    process = initialize_distributed()
+    device = process.device()
 
-    import torch.distributed as dist
-
-    # Get device and world size
-    if dist.is_available() and dist.is_initialized():
-        device = torch.device(f"cuda:{dist.get_rank()}")
-        world_size = dist.get_world_size()
-    else:
-        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-        world_size = 1
-
-    print(f"Device: {device}")
-    print(f"World size: {world_size}")
+    if process.is_main_process:
+        print(f"Device: {device}")
+        print(f"World size: {process.world_size}")
 
     # Initialize EchoDiT flow matching model for TTS
     print("Loading EchoDiT flow matching model...")
     use_speaker_conditioning, _, speaker_patch_size = resolve_speaker_training_options(config)
+    use_language_conditioning, _, supported_languages = resolve_language_training_options(config)
+    supported_reference_languages, _ = resolve_reference_language_training_options(
+        config,
+        use_speaker_conditioning=use_speaker_conditioning,
+        use_language_conditioning=use_language_conditioning,
+    )
+    architecture = resolve_model_architecture(config)
     flow_model = create_flow_matching_echodit(
         latent_size=config["dacvae_latent_dim"],
-        model_size=config["model_size"],
-        num_layers=config["num_layers"],
-        num_heads=config["num_heads"],
-        intermediate_size=config["intermediate_size"],
         text_vocab_size=config["text_vocab_size"],
-        text_model_size=config["text_model_size"],
-        text_num_layers=config["text_num_layers"],
-        text_num_heads=config["text_num_heads"],
-        text_intermediate_size=config["text_intermediate_size"],
         speaker_patch_size=speaker_patch_size,
-        speaker_model_size=config.get("speaker_model_size", 512),
-        speaker_num_layers=config.get("speaker_num_layers", 4),
-        speaker_num_heads=config.get("speaker_num_heads", 8),
-        speaker_intermediate_size=config.get("speaker_intermediate_size", 2048),
-        timestep_embed_size=config.get("timestep_embed_size", 256),
-        adaln_rank=config.get("adaln_rank", 128),
+        **architecture.model_kwargs(),
         norm_eps=config.get("norm_eps", 1e-6),
         cfg_dropout=config["cfg_dropout"],
         cfg_dropout_text=config.get("cfg_dropout_text", 0.1),
         cfg_dropout_speaker=config.get("cfg_dropout_speaker", 0.1),
         use_speaker_conditioning=use_speaker_conditioning,
+        use_language_conditioning=use_language_conditioning,
+        supported_languages=supported_languages,
+        supported_reference_languages=supported_reference_languages,
     )
     print(f"Speaker conditioning: {'ENABLED' if use_speaker_conditioning else 'DISABLED'}")
+    print(
+        "Language conditioning: "
+        f"{'ENABLED' if use_language_conditioning else 'DISABLED'} "
+        f"({', '.join(supported_languages)})"
+    )
     # Note: Do NOT move model to device manually - Trainer handles this
 
     # Print model info
@@ -244,9 +244,6 @@ def train(
             expected_latent_size=config["dacvae_latent_dim"],
         )
 
-    # Check if running in distributed mode
-    is_distributed = dist.is_available() and dist.is_initialized()
-
     # Load TTS dataset (local or from HuggingFace)
     tts_dataset_local = config.get("TTS_dataset_local")
 
@@ -256,8 +253,7 @@ def train(
         ds_tts = load_from_disk(tts_dataset_local)
     else:
         # Download from HuggingFace
-        is_main_process = not is_distributed or dist.get_rank() == 0
-        if is_main_process:
+        if process.is_main_process:
             print("Downloading TTS dataset with snapshot_download...")
             snapshot_download(
                 repo_id=tts_dataset_name,
@@ -266,7 +262,7 @@ def train(
                 max_workers=64,
             )
 
-        if is_distributed:
+        if process.is_distributed:
             dist.barrier()
 
         print(f"Loading TTS dataset from HuggingFace: {tts_dataset_name}")
@@ -277,6 +273,10 @@ def train(
         ds_tts,
         latent_size=config["dacvae_latent_dim"],
         use_speaker_conditioning=use_speaker_conditioning,
+        use_language_conditioning=use_language_conditioning,
+        supported_languages=supported_languages,
+        supported_reference_languages=supported_reference_languages,
+        require_language_coverage=True,
     )
 
     # Data collator
@@ -301,8 +301,7 @@ def train(
         max_grad_norm=config.get("max_grad_norm", 1.0),
         logging_steps=config.get("logging_steps", 10),
         save_steps=save_steps,
-        bf16=True,
-        fsdp=None,  # FSDP disabled - auto_wrap breaks embedding layers
+        bf16=config.get("mixed_precision", "bf16") == "bf16",
         report_to="wandb",
         remove_unused_columns=False,
         lr_scheduler_type=config.get("lr_scheduler_type", "cosine"),
@@ -311,6 +310,9 @@ def train(
         dataloader_drop_last=config.get("dataloader_drop_last", True),
         gradient_checkpointing=config.get("gradient_checkpointing", False),  # Read from config
         save_total_limit=config.get("save_total_limit", 3),
+        ddp_find_unused_parameters=False,
+        ddp_bucket_cap_mb=config.get("ddp_bucket_cap_mb", 25),
+        local_rank=process.trainer_local_rank,
     )
 
     # Initialize trainer
@@ -334,3 +336,5 @@ def train(
     trainer.save_model(os.path.join(save_folder, "final"))
 
     print("Training complete!")
+    if process.is_distributed:
+        cleanup_distributed()

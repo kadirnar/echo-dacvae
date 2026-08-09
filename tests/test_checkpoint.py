@@ -72,6 +72,7 @@ class FlowCheckpointTest(unittest.TestCase):
                 "speaker_conditioning_version": torch.tensor(SPEAKER_CONDITIONING_VERSION),
                 "speaker_patch_layout_version": torch.tensor(SPEAKER_PATCH_LAYOUT_VERSION),
                 "speaker_patch_size_metadata": torch.tensor(4),
+                "dit.speaker_encoder.in_proj.weight": torch.empty(2, 8),
             },
         )
         legacy = FlowCheckpoint(
@@ -120,6 +121,9 @@ class FlowCheckpointTest(unittest.TestCase):
             def __init__(self):
                 super().__init__()
                 self.weight = torch.nn.Parameter(torch.zeros(1))
+                self.dit = torch.nn.Module()
+                self.dit.speaker_encoder = torch.nn.Module()
+                self.dit.speaker_encoder.in_proj = torch.nn.Linear(4, 1, bias=False)
                 self.register_buffer("null_speaker_embed", torch.zeros(1, 1, 4))
                 self.register_buffer(
                     "speaker_conditioning_version",
@@ -133,7 +137,13 @@ class FlowCheckpointTest(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as directory:
             checkpoint_path = Path(directory) / "text-only.bin"
-            torch.save({"module.weight": torch.ones(1)}, checkpoint_path)
+            torch.save(
+                {
+                    "module.weight": torch.ones(1),
+                    "module.dit.speaker_encoder.in_proj.weight": torch.zeros(1, 4),
+                },
+                checkpoint_path,
+            )
 
             with self.assertRaisesRegex(RuntimeError, "initialize_speaker_conditioning"):
                 load_pretrained_checkpoint(TinySpeakerModel(), checkpoint_path)
@@ -161,6 +171,9 @@ class FlowCheckpointTest(unittest.TestCase):
             def __init__(self):
                 super().__init__()
                 self.weight = torch.nn.Parameter(torch.zeros(1))
+                self.dit = torch.nn.Module()
+                self.dit.speaker_encoder = torch.nn.Module()
+                self.dit.speaker_encoder.in_proj = torch.nn.Linear(4, 1, bias=False)
                 self.register_buffer("null_speaker_embed", torch.zeros(1, 1, 4))
                 self.register_buffer(
                     "speaker_conditioning_version",

@@ -25,6 +25,7 @@ finetune_mode: "full"          # "full", "lora", "adapter" (lora/adapter not imp
 # Model Configuration (must match pretrained model)
 # ============================================================================
 
+model_preset: "xlarge"  # Must describe the selected checkpoint architecture
 dacvae_model: "facebook/dacvae-watermarked"
 dacvae_backend: "bundled"  # "bundled", "fast", or "auto"
 dacvae_latent_dim: 128
@@ -48,6 +49,13 @@ speaker_intermediate_size: 2048
 use_speaker_conditioning: false  # Enable only with a validated speaker_latents dataset
 initialize_speaker_conditioning: false  # Set true when adding it to a text-only checkpoint
 
+use_language_conditioning: false  # Enable for a versioned multilingual checkpoint
+initialize_language_conditioning: false  # Set true when adding languages to monolingual weights
+supported_languages: ["en"]  # Must match training rows and checkpoint metadata
+supported_reference_languages: null  # Exact speaker-reference language coverage
+initialize_cross_lingual_capability: false  # Add metadata only while training matching rows
+freeze_language_embedding: false
+
 timestep_embed_size: 256
 adaln_rank: 128
 norm_eps: 1.0e-6
@@ -67,6 +75,7 @@ weight_decay: 0.01
 warmup_steps: 500
 warmup_ratio: 0.05
 gradient_accumulation_steps: 4  # Effective batch = 32 x 4 = 128
+ddp_bucket_cap_mb: 25
 max_grad_norm: 0.5
 save_steps: 1000
 logging_steps: 10

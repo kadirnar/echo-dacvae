@@ -20,6 +20,17 @@ _LAZY_EXPORTS = {
     "FlowMatchingLoss": ("vyvotts.losses", "FlowMatchingLoss"),
     "FlowMatchingTTSInference": ("vyvotts.inference", "FlowMatchingTTSInference"),
     "GenerationConfig": ("vyvotts.configuration", "GenerationConfig"),
+    "CrossLingualUnsupportedError": (
+        "vyvotts.languages",
+        "CrossLingualUnsupportedError",
+    ),
+    "Language": ("vyvotts.languages", "Language"),
+    "LanguagePair": ("vyvotts.languages", "LanguagePair"),
+    "MultilingualUnsupportedError": (
+        "vyvotts.languages",
+        "MultilingualUnsupportedError",
+    ),
+    "ModelPreset": ("vyvotts.model_presets", "ModelPreset"),
     "ODESolver": ("vyvotts.solvers", "ODESolver"),
     "RealtimeTTSInference": ("vyvotts.inference_realtime", "RealtimeTTSInference"),
     "RotaryPositionalEncoding": ("vyvotts.modules", "RotaryPositionalEncoding"),
@@ -32,6 +43,9 @@ _LAZY_EXPORTS = {
     ),
     "create_data_collator": ("vyvotts.dataset.data_collator", "create_data_collator"),
     "create_flow_matching_echodit": ("vyvotts.models", "create_flow_matching_echodit"),
+    "get_model_preset": ("vyvotts.model_presets", "get_model_preset"),
+    "list_model_presets": ("vyvotts.model_presets", "list_model_presets"),
+    "normalize_language": ("vyvotts.languages", "normalize_language"),
     "load_dacvae": ("vyvotts.dacvae", "load_dacvae"),
 }
 

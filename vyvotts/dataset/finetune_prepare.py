@@ -13,9 +13,14 @@ from tqdm import tqdm
 from vyvotts.dacvae import load_dacvae
 from vyvotts.dataset.speaker_references import (
     build_speaker_index,
-    collect_reference_audio,
+    collect_reference_audio_with_language,
     select_reference_indices,
 )
+from vyvotts.distributed import (
+    cleanup_distributed as cleanup_process_group,
+)
+from vyvotts.distributed import initialize_distributed, shard_indices
+from vyvotts.languages import DEFAULT_LANGUAGE, normalize_language
 from vyvotts.tokenization import encode_tts_text
 
 # Suppress audio decoding warnings
@@ -24,22 +29,14 @@ warnings.filterwarnings("ignore", category=FutureWarning)
 
 
 def setup_distributed():
-    """Setup distributed training if available."""
-    if "LOCAL_RANK" in os.environ:
-        local_rank = int(os.environ["LOCAL_RANK"])
-        world_size = int(os.environ.get("WORLD_SIZE", 1))
-
-        torch.cuda.set_device(local_rank)
-        dist.init_process_group(backend="nccl")
-
-        return local_rank, world_size, True
-    return 0, 1, False
+    """Select this torchrun process's GPU before loading DACVAE."""
+    process = initialize_distributed()
+    return process.local_rank, process.world_size, process.is_distributed
 
 
 def cleanup_distributed():
-    """Cleanup distributed training."""
-    if dist.is_initialized():
-        dist.destroy_process_group()
+    """Release the data workers' process group after shard merging."""
+    cleanup_process_group(barrier=False)
 
 
 class DataPreparer:
@@ -51,6 +48,7 @@ class DataPreparer:
         device: str = "cuda",
         dacvae_backend: str = "bundled",
         max_reference_seconds: float = 30.0,
+        language: str = DEFAULT_LANGUAGE,
     ):
         self.device = device
         if max_reference_seconds <= 0:
@@ -64,6 +62,7 @@ class DataPreparer:
 
         self.sample_rate = self.dacvae.sample_rate  # 48000
         self.max_reference_samples = int(max_reference_seconds * self.sample_rate)
+        self.language = normalize_language(language)
 
         # Setup tiktoken tokenizer
         print("Setting up tiktoken tokenizer...")
@@ -93,9 +92,9 @@ class DataPreparer:
 
         return latents.squeeze(0).cpu().numpy()  # [D, T_latent]
 
-    def tokenize_text(self, text: str) -> list:
+    def tokenize_text(self, text: str, language: str | None = None) -> list:
         """Tokenize text and add special tokens for TTS."""
-        return encode_tts_text(text, self.tokenizer)
+        return encode_tts_text(text, self.tokenizer, language=language or self.language)
 
     @torch.no_grad()
     def extract_speaker_latents(
@@ -135,8 +134,12 @@ class DataPreparer:
         example: dict,
         speaker_references: list[tuple[np.ndarray, int]] | None = None,
         audio_column: str = "audio",
+        language: str | None = None,
+        speaker_language: str | None = None,
     ) -> dict:
         """Process a single example."""
+        target_language = normalize_language(language or self.language)
+        reference_language = normalize_language(speaker_language or target_language)
         try:
             # Get audio
             audio_data = example.get(audio_column, {})
@@ -162,18 +165,20 @@ class DataPreparer:
             latents = self.extract_latents(audio, sr)
 
             # Tokenize text
-            conditioning_ids = self.tokenize_text(text)
+            conditioning_ids = self.tokenize_text(text, target_language)
 
             result = {
                 "latents": latents,
                 "conditioning_ids": conditioning_ids,
                 "text": text,
+                "language": target_language,
             }
             if speaker_references is not None:
                 speaker_latents = self.extract_speaker_latents(speaker_references)
                 if speaker_latents is None:
                     return None
                 result["speaker_latents"] = speaker_latents
+                result["speaker_language"] = reference_language
             return result
         except Exception as e:
             print(f"Error processing example: {e}")
@@ -193,6 +198,8 @@ def prepare_finetune_dataset(
     max_reference_seconds: float = 30.0,
     max_reference_utterances: int = 3,
     reference_seed: int = 1234,
+    language: str = DEFAULT_LANGUAGE,
+    language_column: str | None = None,
 ) -> None:
     """Prepare a Hugging Face dataset for EchoDiT fine-tuning.
 
@@ -235,6 +242,7 @@ def prepare_finetune_dataset(
         dacvae_backend=dacvae_backend,
         device=device,
         max_reference_seconds=max_reference_seconds,
+        language=language,
     )
 
     speaker_index = (
@@ -243,7 +251,7 @@ def prepare_finetune_dataset(
 
     # Split dataset for distributed processing
     if is_distributed:
-        indices = list(range(rank, len(ds), world_size))
+        indices = list(shard_indices(len(ds), rank=rank, world_size=world_size))
         ds_shard = ds.select(indices)
         shard_to_original = {local: original for local, original in enumerate(indices)}
         if is_main:
@@ -263,6 +271,10 @@ def prepare_finetune_dataset(
             example = ds_shard[i]
             original_index = shard_to_original[i]
             speaker_references = None
+            target_language = normalize_language(
+                example.get(language_column, language) if language_column else language
+            )
+            speaker_language = None
             if speaker_index is not None:
                 reference_indices = select_reference_indices(
                     speaker_index,
@@ -271,10 +283,12 @@ def prepare_finetune_dataset(
                     maximum_utterances=max_reference_utterances,
                     seed=reference_seed,
                 )
-                speaker_references = collect_reference_audio(
+                speaker_references, speaker_language = collect_reference_audio_with_language(
                     ds,
                     reference_indices,
                     audio_column=audio_column,
+                    language_column=language_column,
+                    fallback_language=target_language,
                 )
                 if not speaker_references:
                     skipped_count += 1
@@ -283,6 +297,8 @@ def prepare_finetune_dataset(
                 example,
                 speaker_references,
                 audio_column=audio_column,
+                language=target_language,
+                speaker_language=speaker_language,
             )
             if result is not None:
                 processed_examples.append(result)

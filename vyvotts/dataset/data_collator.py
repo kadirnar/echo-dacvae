@@ -5,7 +5,32 @@ import torch
 import torch.nn.functional as F
 from torch.nn.utils.rnn import pad_sequence
 
+from vyvotts.languages import DEFAULT_LANGUAGE, language_from_id, language_id
 from vyvotts.tokenization import PAD_TOKEN
+
+
+def _language_id_from_sample(
+    sample: dict[str, Any],
+    *,
+    code_key: str,
+    id_key: str,
+    default: str,
+) -> int:
+    """Resolve either human-readable or precomputed language metadata."""
+    declared_id = sample.get(id_key)
+    if code_key not in sample and declared_id is not None:
+        declared_id = int(declared_id)
+        language_from_id(declared_id)
+        return declared_id
+    declared_code = sample.get(code_key, default)
+    resolved_id = language_id(declared_code)
+    if declared_id is None:
+        return resolved_id
+    declared_id = int(declared_id)
+    language_from_id(declared_id)
+    if declared_id != resolved_id:
+        raise ValueError(f"Conflicting {code_key}={declared_code!r} and {id_key}={declared_id}.")
+    return declared_id
 
 
 class FlowMatchingDataCollator:
@@ -146,11 +171,21 @@ class FlowMatchingDataCollator:
         # Create attention mask for conditioning
         conditioning_mask = (conditioning_ids_padded != self.pad_token).long()
 
+        target_language_ids = [
+            _language_id_from_sample(
+                sample,
+                code_key="language",
+                id_key="language_id",
+                default=DEFAULT_LANGUAGE,
+            )
+            for sample in samples
+        ]
         result = {
             "latents": latents_padded,
             "latent_mask": latent_mask,
             "conditioning_ids": conditioning_ids_padded,
             "conditioning_mask": conditioning_mask,
+            "language_ids": torch.tensor(target_language_ids, dtype=torch.long),
         }
 
         # Speaker conditioning must be present consistently across the batch.
@@ -205,6 +240,18 @@ class FlowMatchingDataCollator:
 
             result["speaker_latents"] = speaker_padded
             result["speaker_mask"] = speaker_mask
+            result["speaker_language_ids"] = torch.tensor(
+                [
+                    _language_id_from_sample(
+                        sample,
+                        code_key="speaker_language",
+                        id_key="speaker_language_id",
+                        default=language_from_id(target_language_id).code,
+                    )
+                    for sample, target_language_id in zip(samples, target_language_ids)
+                ],
+                dtype=torch.long,
+            )
 
         return result
 
@@ -269,8 +316,15 @@ class SimpleTTSCollator:
         pad_token: Padding token ID
     """
 
-    def __init__(self, pad_token: int = PAD_TOKEN):
+    def __init__(
+        self,
+        pad_token: int = PAD_TOKEN,
+        speaker_patch_size: int = 4,
+    ):
+        if speaker_patch_size <= 0:
+            raise ValueError("speaker_patch_size must be greater than zero")
         self.pad_token = pad_token
+        self.speaker_patch_size = speaker_patch_size
 
     def __call__(self, features: list[dict[str, Any]]) -> dict[str, torch.Tensor]:
         """Collate TTS features."""

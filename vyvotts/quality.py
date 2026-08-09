@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import re
+import unicodedata
 from pathlib import Path
 from typing import Any
 
@@ -10,13 +10,16 @@ import torch
 import torchaudio
 
 from vyvotts.benchmarking import file_metadata
-
-_NON_WORD = re.compile(r"[^A-Z0-9']+")
+from vyvotts.languages import DEFAULT_LANGUAGE, LANGUAGE_BY_CODE, LanguagePair, normalize_language
 
 
 def normalize_transcript(text: str) -> list[str]:
-    """Normalize English text into words for a transparent WER calculation."""
-    return [word for word in _NON_WORD.sub(" ", text.upper()).split() if word]
+    """Normalize Unicode text into words for a transparent WER calculation."""
+    normalized = unicodedata.normalize("NFKC", text).upper()
+    words = "".join(
+        character if character.isalnum() or character == "'" else " " for character in normalized
+    )
+    return [word for word in words.split() if word]
 
 
 def word_error_count(reference: list[str], hypothesis: list[str]) -> int:
@@ -44,6 +47,135 @@ def word_error_rate(reference_text: str, hypothesis_text: str) -> tuple[int, flo
         raise ValueError("reference text must contain at least one word.")
     errors = word_error_count(reference, normalize_transcript(hypothesis_text))
     return errors, errors / len(reference)
+
+
+def normalize_characters(text: str) -> list[str]:
+    """Normalize Unicode text into alphanumeric characters for transparent CER."""
+    normalized = unicodedata.normalize("NFKC", text).casefold()
+    return [character for character in normalized if character.isalnum()]
+
+
+def character_error_rate(reference_text: str, hypothesis_text: str) -> tuple[int, float]:
+    """Return character-error count and rate for scripts without word boundaries."""
+    reference = normalize_characters(reference_text)
+    if not reference:
+        raise ValueError("reference text must contain at least one alphanumeric character.")
+    errors = word_error_count(reference, normalize_characters(hypothesis_text))
+    return errors, errors / len(reference)
+
+
+def transcript_error_rate(
+    reference_text: str,
+    hypothesis_text: str,
+    *,
+    language: str = DEFAULT_LANGUAGE,
+) -> dict[str, float | int | str]:
+    """Score a transcript with WER or CER according to its registered script."""
+    code = normalize_language(language)
+    script = LANGUAGE_BY_CODE[code].script
+    if script in {"Hans", "Hant", "Jpan", "Kore"}:
+        errors, rate = character_error_rate(reference_text, hypothesis_text)
+        metric = "cer"
+    else:
+        errors, rate = word_error_rate(reference_text, hypothesis_text)
+        metric = "wer"
+    return {
+        "language": code,
+        "metric": metric,
+        "errors": errors,
+        "error_rate": rate,
+    }
+
+
+def speaker_similarity(
+    reference_embedding: torch.Tensor,
+    synthesized_embedding: torch.Tensor,
+) -> float:
+    """Return cosine similarity for two fixed-size speaker embeddings."""
+    reference = torch.as_tensor(reference_embedding, dtype=torch.float32).flatten()
+    synthesized = torch.as_tensor(synthesized_embedding, dtype=torch.float32).flatten()
+    if reference.numel() == 0 or synthesized.numel() == 0:
+        raise ValueError("speaker embeddings must not be empty.")
+    if reference.shape != synthesized.shape:
+        raise ValueError(
+            "speaker embeddings must have the same flattened shape; "
+            f"received {tuple(reference.shape)} and {tuple(synthesized.shape)}."
+        )
+    if not torch.isfinite(reference).all() or not torch.isfinite(synthesized).all():
+        raise ValueError("speaker embeddings must contain only finite values.")
+    if reference.norm() == 0 or synthesized.norm() == 0:
+        raise ValueError("speaker embeddings must have non-zero magnitude.")
+    return float(torch.nn.functional.cosine_similarity(reference, synthesized, dim=0))
+
+
+def cross_lingual_quality_report(
+    reference_text: str,
+    hypothesis_text: str,
+    reference_speaker_embedding: torch.Tensor,
+    synthesized_speaker_embedding: torch.Tensor,
+    *,
+    target_language: str,
+    reference_language: str,
+    asr_model: str | None = None,
+    speaker_verification_model: str | None = None,
+    maximum_error_rate: float | None = None,
+    minimum_speaker_similarity: float | None = None,
+) -> dict[str, Any]:
+    """Combine reproducible intelligibility and source-speaker preservation records.
+
+    Thresholds are optional because they must come from checkpoint- and pair-specific
+    baseline distributions rather than library defaults.
+    """
+    if maximum_error_rate is not None and not 0 <= maximum_error_rate <= 1:
+        raise ValueError("maximum_error_rate must be between 0 and 1.")
+    if minimum_speaker_similarity is not None and not -1 <= minimum_speaker_similarity <= 1:
+        raise ValueError("minimum_speaker_similarity must be between -1 and 1.")
+    pair = LanguagePair.resolve(
+        target_language,
+        reference_language,
+        has_reference=True,
+    )
+    intelligibility = transcript_error_rate(
+        reference_text,
+        hypothesis_text,
+        language=pair.target,
+    )
+    similarity = speaker_similarity(
+        reference_speaker_embedding,
+        synthesized_speaker_embedding,
+    )
+    checks = {
+        "intelligibility": (
+            intelligibility["error_rate"] <= maximum_error_rate
+            if maximum_error_rate is not None
+            else None
+        ),
+        "speaker_similarity": (
+            similarity >= minimum_speaker_similarity
+            if minimum_speaker_similarity is not None
+            else None
+        ),
+    }
+    thresholds_complete = all(value is not None for value in checks.values())
+    return {
+        "language_pair": {
+            "target": pair.target,
+            "reference": pair.reference,
+            "cross_lingual": pair.is_cross_lingual,
+        },
+        "models": {
+            "asr": asr_model,
+            "speaker_verification": speaker_verification_model,
+        },
+        "intelligibility": intelligibility,
+        "speaker_similarity": similarity,
+        "thresholds": {
+            "maximum_error_rate": maximum_error_rate,
+            "minimum_speaker_similarity": minimum_speaker_similarity,
+        },
+        "checks": checks,
+        "passed": all(checks.values()) if thresholds_complete else None,
+    }
 
 
 def audio_metrics(waveform: torch.Tensor, sample_rate: int) -> dict[str, Any]:
@@ -100,10 +232,17 @@ def evaluate_audio_file(
     *,
     device: str | None = None,
     maximum_wer: float = 0.35,
+    language: str = DEFAULT_LANGUAGE,
 ) -> dict[str, Any]:
     """Transcribe a generated WAV and return a pass/fail quality report."""
     if not 0 <= maximum_wer <= 1:
         raise ValueError("maximum_wer must be between 0 and 1.")
+    language = normalize_language(language)
+    if language != DEFAULT_LANGUAGE:
+        raise ValueError(
+            "The bundled WAV2VEC2_ASR_BASE_960H evaluator is English-only. "
+            "Use transcript_error_rate with a language-appropriate ASR transcript."
+        )
     selected_device = device or ("cuda" if torch.cuda.is_available() else "cpu")
     path = Path(audio_path)
     waveform, sample_rate = torchaudio.load(str(path))
@@ -126,6 +265,7 @@ def evaluate_audio_file(
         "audio_path": str(path),
         "audio_artifact": file_metadata(path, label=str(path)),
         "expected_text": expected_text,
+        "language": language,
         "transcript": transcript,
         "asr_model": asr_model,
         "word_errors": errors,
@@ -139,8 +279,13 @@ def evaluate_audio_file(
 
 __all__ = [
     "audio_metrics",
+    "character_error_rate",
+    "cross_lingual_quality_report",
     "evaluate_audio_file",
+    "normalize_characters",
     "normalize_transcript",
+    "speaker_similarity",
+    "transcript_error_rate",
     "word_error_count",
     "word_error_rate",
 ]

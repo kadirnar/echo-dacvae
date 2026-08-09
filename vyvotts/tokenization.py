@@ -5,6 +5,8 @@ from __future__ import annotations
 import re
 from typing import Protocol
 
+from vyvotts.languages import Language, normalize_language
+
 TOKENIZER_NAME = "cl100k_base"
 TOKENIZER_LENGTH = 100277
 
@@ -66,6 +68,7 @@ def encode_tts_text(
     *,
     parse_emotion_tags: bool = True,
     vocab_size: int | None = None,
+    language: str | Language | None = None,
 ) -> list[int]:
     """Encode text and wrap it in the token sequence expected by EchoDiT.
 
@@ -74,6 +77,9 @@ def encode_tts_text(
     """
     if not isinstance(text, str):
         raise TypeError(f"text must be a string, received {type(text).__name__}")
+    # Token IDs are language-neutral, but validation belongs at this boundary so
+    # an encodable Unicode string cannot silently bypass the language registry.
+    normalize_language(language)
 
     if parse_emotion_tags:
         text_tokens: list[int] = []

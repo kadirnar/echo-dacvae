@@ -138,6 +138,7 @@ class FlowMatchingLoss(nn.Module):
         latent_mask: torch.Tensor | None = None,  # [B, T]
         speaker_latent: torch.Tensor | None = None,  # [B, D, T_speaker]
         speaker_mask: torch.Tensor | None = None,  # [B, T_speaker] or [B, L_speaker]
+        language_ids: torch.Tensor | None = None,  # [B] target-language IDs
     ) -> torch.Tensor:
         """
         Compute flow matching loss.
@@ -150,6 +151,7 @@ class FlowMatchingLoss(nn.Module):
             latent_mask: Mask for latents [B, T]
             speaker_latent: Speaker reference latents [B, D, T_speaker] (optional)
             speaker_mask: Valid speaker frames or patches (optional)
+            language_ids: Stable target-language IDs (optional for legacy English)
 
         Returns:
             Loss scalar
@@ -196,6 +198,7 @@ class FlowMatchingLoss(nn.Module):
             attention_mask=conditioning_mask,
             speaker_latent=speaker_latent,
             speaker_mask=speaker_mask,
+            language_ids=language_ids,
             use_cfg_dropout=True,
         )
 

@@ -45,6 +45,7 @@ class ODESolver:
         scm_ctx: Optional["SCMContext"] = None,
         step_callback: Callable[[int, torch.Tensor], None] | None = None,
         fuse_cfg_branches: bool = False,
+        language_ids: torch.Tensor | None = None,
     ) -> torch.Tensor:
         if device is None:
             device = next(model.parameters()).device
@@ -56,6 +57,10 @@ class ODESolver:
 
         # Move to device
         conditioning_ids = conditioning_ids.to(device)
+        if language_ids is not None:
+            if language_ids.ndim != 1 or language_ids.shape[0] != batch_size:
+                raise ValueError("language_ids must have shape [batch].")
+            language_ids = language_ids.to(device=device, dtype=torch.long)
         if conditioning_mask is not None:
             conditioning_mask = conditioning_mask.to(device)
         if speaker_latent is not None:
@@ -82,22 +87,31 @@ class ODESolver:
         if fuse_cfg_branches:
             prepare_cfg = getattr(model, "prepare_fused_cfg_conditioning", None)
             if cfg_scale != 1.0 and callable(prepare_cfg):
+                prepare_cfg_kwargs = {
+                    "cfg_mode": cfg_mode,
+                    "speaker_mask": speaker_mask,
+                }
+                if language_ids is not None:
+                    prepare_cfg_kwargs["language_ids"] = language_ids
                 prepared_cfg_conditioning = prepare_cfg(
                     conditioning_ids,
                     conditioning_mask,
                     speaker_latent,
-                    cfg_mode=cfg_mode,
-                    speaker_mask=speaker_mask,
+                    **prepare_cfg_kwargs,
                 )
                 prepared_conditioning = prepared_cfg_conditioning.conditional
             if prepared_conditioning is None:
                 prepare_conditioning = getattr(model, "prepare_inference_conditioning", None)
                 if callable(prepare_conditioning):
+                    prepare_kwargs = {}
+                    if language_ids is not None:
+                        prepare_kwargs["language_ids"] = language_ids
                     prepared_conditioning = prepare_conditioning(
                         conditioning_ids,
                         conditioning_mask,
                         speaker_latent,
                         speaker_mask,
+                        **prepare_kwargs,
                     )
 
         def model_velocity(
@@ -123,6 +137,8 @@ class ODESolver:
                 cfg_kwargs = {}
                 if fuse_cfg_branches:
                     cfg_kwargs["fuse_cfg_branches"] = True
+                if language_ids is not None:
+                    cfg_kwargs["language_ids"] = language_ids
                 return model.forward_with_cfg(
                     x_in,
                     conditioning_ids,
@@ -140,8 +156,26 @@ class ODESolver:
             if speaker_latent is None:
                 # Preserve compatibility with simple callable models that
                 # implement only the original four-argument protocol.
+                if language_ids is not None:
+                    return model(
+                        latents=x_in,
+                        conditioning_ids=conditioning_ids,
+                        timesteps=t_in,
+                        attention_mask=conditioning_mask,
+                        language_ids=language_ids,
+                    )
                 return model(x_in, conditioning_ids, t_in, conditioning_mask)
             if speaker_mask is None:
+                if language_ids is not None:
+                    return model(
+                        latents=x_in,
+                        conditioning_ids=conditioning_ids,
+                        timesteps=t_in,
+                        attention_mask=conditioning_mask,
+                        speaker_latent=speaker_latent,
+                        use_cfg_dropout=False,
+                        language_ids=language_ids,
+                    )
                 return model(
                     x_in,
                     conditioning_ids,
@@ -150,15 +184,18 @@ class ODESolver:
                     speaker_latent,
                     False,
                 )
-            return model(
-                latents=x_in,
-                conditioning_ids=conditioning_ids,
-                timesteps=t_in,
-                attention_mask=conditioning_mask,
-                speaker_latent=speaker_latent,
-                use_cfg_dropout=False,
-                speaker_mask=speaker_mask,
-            )
+            model_kwargs = {
+                "latents": x_in,
+                "conditioning_ids": conditioning_ids,
+                "timesteps": t_in,
+                "attention_mask": conditioning_mask,
+                "speaker_latent": speaker_latent,
+                "use_cfg_dropout": False,
+                "speaker_mask": speaker_mask,
+            }
+            if language_ids is not None:
+                model_kwargs["language_ids"] = language_ids
+            return model(**model_kwargs)
 
         dt = 1.0 / num_steps
 

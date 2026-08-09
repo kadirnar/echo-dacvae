@@ -4,7 +4,6 @@ import json
 import os
 import shutil
 import warnings
-from datetime import timedelta
 
 import numpy as np
 import tiktoken
@@ -16,6 +15,11 @@ from datasets import Dataset, concatenate_datasets, load_dataset, load_from_disk
 from tqdm import tqdm
 
 from vyvotts.dacvae import load_dacvae
+from vyvotts.distributed import (
+    cleanup_distributed as cleanup_process_group,
+)
+from vyvotts.distributed import initialize_distributed
+from vyvotts.languages import DEFAULT_LANGUAGE, normalize_language
 from vyvotts.tokenization import (
     PAD_TOKEN,
     START_OF_TEXT,
@@ -29,28 +33,14 @@ warnings.filterwarnings("ignore", category=FutureWarning)
 
 
 def setup_distributed():
-    """Setup distributed training if available."""
-    if "LOCAL_RANK" in os.environ:
-        local_rank = int(os.environ["LOCAL_RANK"])
-        world_size = int(os.environ.get("WORLD_SIZE", 1))
-
-        os.environ.setdefault("NCCL_TIMEOUT", "7200")
-
-        torch.cuda.set_device(local_rank)
-        dist.init_process_group(
-            backend="nccl",
-            timeout=timedelta(hours=2),
-        )
-
-        return local_rank, world_size, True
-    return 0, 1, False
+    """Select this torchrun process's GPU before loading DACVAE."""
+    process = initialize_distributed()
+    return process.local_rank, process.world_size, process.is_distributed
 
 
 def cleanup_distributed():
-    """Cleanup distributed training."""
-    if dist.is_initialized():
-        dist.barrier()
-        dist.destroy_process_group()
+    """Synchronize all data workers and release their process group."""
+    cleanup_process_group()
 
 
 class EmiliaPreparer:
@@ -61,6 +51,7 @@ class EmiliaPreparer:
         dacvae_model: str,
         device: str,
         dacvae_backend: str = "bundled",
+        language: str = DEFAULT_LANGUAGE,
     ):
         self.device = device
 
@@ -70,6 +61,7 @@ class EmiliaPreparer:
             device=device,
         )
         self.sample_rate = self.dacvae.sample_rate
+        self.language = normalize_language(language)
 
         self.tokenizer = tiktoken.get_encoding("cl100k_base")
 
@@ -92,14 +84,14 @@ class EmiliaPreparer:
 
         return latents.squeeze(0).cpu().numpy()
 
-    def tokenize_text(self, text: str) -> list:
+    def tokenize_text(self, text: str, language: str | None = None) -> list:
         """
         Tokenize text with special tokens and emotion tags.
 
         Emotion tags like <laugh>, <sigh>, <cry> are converted to special tokens
         instead of being encoded as regular text.
         """
-        return encode_tts_text(text, self.tokenizer)
+        return encode_tts_text(text, self.tokenizer, language=language or self.language)
 
     def process_sample(self, sample: dict) -> dict:
         """
@@ -149,11 +141,12 @@ class EmiliaPreparer:
                 return None
 
             latents = self.extract_latents(audio, sr)
-            conditioning_ids = self.tokenize_text(text)
+            conditioning_ids = self.tokenize_text(text, self.language)
 
             return {
                 "latents": latents,
                 "conditioning_ids": conditioning_ids,
+                "language": self.language,
             }
         except Exception:
             return None
@@ -163,6 +156,7 @@ class EmiliaPreparer:
         processed = {
             "latents": [],
             "conditioning_ids": [],
+            "language": [],
         }
 
         for sample in batch_data:
@@ -170,6 +164,7 @@ class EmiliaPreparer:
             if result is not None:
                 processed["latents"].append(result["latents"])
                 processed["conditioning_ids"].append(result["conditioning_ids"])
+                processed["language"].append(result["language"])
 
         return processed
 
@@ -261,6 +256,7 @@ def prepare_emilia_dataset(
         dacvae_model=dacvae_model,
         device=device,
         dacvae_backend=dacvae_backend,
+        language=language,
     )
 
     if is_main:
@@ -274,11 +270,10 @@ def prepare_emilia_dataset(
 
     try:
         for i, sample in enumerate(tqdm(dataset_iter, desc=f"Rank {rank}", disable=not is_main)):
+            if max_samples and i >= max_samples:
+                break
             if is_distributed and i % world_size != rank:
                 continue
-
-            if max_samples and sample_count >= max_samples:
-                break
 
             batch_data.append(sample)
             sample_count += 1

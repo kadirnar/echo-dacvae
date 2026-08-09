@@ -9,6 +9,8 @@ from typing import Any
 
 import numpy as np
 
+from vyvotts.languages import normalize_language
+
 
 def build_speaker_index(dataset, speaker_id_column: str) -> dict[Any, list[int]]:
     """Index dataset rows by speaker without selecting target utterances as references."""
@@ -61,8 +63,39 @@ def collect_reference_audio(
     return references
 
 
+def collect_reference_audio_with_language(
+    dataset,
+    indices: Sequence[int],
+    *,
+    audio_column: str,
+    language_column: str | None,
+    fallback_language: str,
+) -> tuple[list[tuple[np.ndarray, int]], str]:
+    """Load a single-language reference set and return its independent source code."""
+    selected_language = None
+    references = []
+    for index in indices:
+        row = dataset[index]
+        row_language = normalize_language(
+            row.get(language_column, fallback_language) if language_column else fallback_language
+        )
+        if selected_language is None:
+            selected_language = row_language
+        if row_language != selected_language:
+            continue
+        audio = row.get(audio_column)
+        if not isinstance(audio, Mapping) or "array" not in audio:
+            continue
+        samples = np.asarray(audio["array"])
+        sample_rate = int(audio.get("sampling_rate", 0))
+        if samples.size and sample_rate > 0:
+            references.append((samples, sample_rate))
+    return references, selected_language or normalize_language(fallback_language)
+
+
 __all__ = [
     "build_speaker_index",
     "collect_reference_audio",
+    "collect_reference_audio_with_language",
     "select_reference_indices",
 ]

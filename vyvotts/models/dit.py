@@ -556,9 +556,15 @@ class TextEncoder(nn.Module):
         num_heads: int,
         intermediate_size: int,
         norm_eps: float,
+        num_languages: int = 0,
     ):
         super().__init__()
         self.text_embedding = nn.Embedding(vocab_size, model_size)
+        self.language_embedding = (
+            nn.Embedding(num_languages + 1, model_size, padding_idx=0)
+            if num_languages > 0
+            else None
+        )
 
         self.blocks = nn.ModuleList()
         for i in range(num_layers):
@@ -578,8 +584,21 @@ class TextEncoder(nn.Module):
             persistent=False,
         )
 
-    def forward(self, input_ids: torch.Tensor, mask: torch.Tensor | None = None) -> torch.Tensor:
+    def forward(
+        self,
+        input_ids: torch.Tensor,
+        mask: torch.Tensor | None = None,
+        language_ids: torch.Tensor | None = None,
+    ) -> torch.Tensor:
         x = self.text_embedding(input_ids)
+        if self.language_embedding is not None:
+            if language_ids is None:
+                raise ValueError("language_ids are required by this multilingual text encoder.")
+            if language_ids.ndim != 1 or language_ids.shape[0] != input_ids.shape[0]:
+                raise ValueError("language_ids must have shape [batch].")
+            x = x + self.language_embedding(language_ids.to(input_ids.device))[:, None, :]
+        elif language_ids is not None:
+            raise ValueError("language_ids require a language-conditioned text encoder.")
 
         freqs_cis = _rotary_frequencies(self, input_ids.shape[1], x.device)
 
@@ -703,6 +722,7 @@ class EchoDiT(nn.Module):
         #
         timestep_embed_size: int = 256,
         adaln_rank: int = 128,
+        num_languages: int = 0,
     ):
         super().__init__()
         self.speaker_patch_size = speaker_patch_size
@@ -717,6 +737,7 @@ class EchoDiT(nn.Module):
             num_heads=text_num_heads,
             intermediate_size=text_intermediate_size,
             norm_eps=norm_eps,
+            num_languages=num_languages,
         )
 
         # Speaker encoder (processes speaker embeddings)
@@ -877,9 +898,10 @@ class EchoDiT(nn.Module):
         self,
         text_input_ids: torch.Tensor,
         text_mask: torch.Tensor | None = None,
+        language_ids: torch.Tensor | None = None,
     ) -> list[tuple[torch.Tensor, torch.Tensor]]:
         """Precompute text KV cache."""
-        text_state = self.text_encoder(text_input_ids, text_mask)
+        text_state = self.text_encoder(text_input_ids, text_mask, language_ids)
         text_state = self.text_norm(text_state)
         return [block.attention.get_kv_cache_text(text_state) for block in self.blocks]
 

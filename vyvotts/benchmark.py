@@ -29,6 +29,7 @@ from vyvotts.configuration import (
 )
 from vyvotts.dacvae import DACVAE_BACKENDS
 from vyvotts.inference_realtime import RealtimeTTSInference
+from vyvotts.languages import DEFAULT_LANGUAGE, LanguagePair
 
 
 def _hub_revision(repo_id: str) -> str | None:
@@ -54,6 +55,9 @@ def _run_once(
     duration: float | None,
     config: GenerationConfig,
     seed: int,
+    language_pair: LanguagePair,
+    reference_audio: str | Path | torch.Tensor | None,
+    reference_sample_rate: int | None,
 ) -> tuple[torch.Tensor, dict[str, float]]:
     torch.manual_seed(seed)
     if torch.cuda.is_available():
@@ -65,6 +69,10 @@ def _run_once(
         config=config,
         duration=duration,
         return_timing=True,
+        reference_audio=reference_audio,
+        reference_sample_rate=reference_sample_rate,
+        language=language_pair.target,
+        reference_language=language_pair.reference,
     )
     if not torch.isfinite(audio).all():
         raise RuntimeError("Inference returned non-finite audio samples.")
@@ -80,6 +88,10 @@ def run_benchmark(
     dacvae_backend: str = "bundled",
     device: str = "cuda",
     text: str = "The quick brown fox jumps over the lazy dog.",
+    language: str = DEFAULT_LANGUAGE,
+    reference_audio: str | Path | torch.Tensor | None = None,
+    reference_sample_rate: int | None = None,
+    reference_language: str | None = None,
     profile: str = "fast",
     duration: float | None = None,
     num_steps: int | None = None,
@@ -117,6 +129,11 @@ def run_benchmark(
         )
 
     requested_checkpoint = str(checkpoint)
+    language_pair = LanguagePair.resolve(
+        language,
+        reference_language,
+        has_reference=reference_audio is not None,
+    )
     requested_dacvae_model = str(dacvae_model)
     output_path = Path(output)
     save_audio_path = Path(save_audio) if save_audio is not None else None
@@ -176,7 +193,7 @@ def run_benchmark(
         cfg_mode=config.cfg_mode,
         cfg_scale_text=config.cfg_scale_text,
         cfg_scale_speaker=config.cfg_scale_speaker,
-        speaker_latent=None,
+        speaker_latent=torch.empty(1) if reference_audio is not None else None,
     )
 
     if tts.device.type == "cuda":
@@ -191,6 +208,9 @@ def run_benchmark(
             duration=duration,
             config=config,
             seed=seed + index,
+            language_pair=language_pair,
+            reference_audio=reference_audio,
+            reference_sample_rate=reference_sample_rate,
         )
         warmups.append({"run": index + 1, **timings})
 
@@ -202,6 +222,9 @@ def run_benchmark(
             duration=duration,
             config=config,
             seed=seed + warmup_runs + index,
+            language_pair=language_pair,
+            reference_audio=reference_audio,
+            reference_sample_rate=reference_sample_rate,
         )
         measurements.append({"run": index + 1, **timings})
 
@@ -278,7 +301,7 @@ def run_benchmark(
         tts.save_audio(audio, str(save_audio_path))
 
     result = {
-        "schema_version": 3,
+        "schema_version": 4,
         "created_at": datetime.now(timezone.utc).isoformat(),
         "definitions": {
             "ttft": (
@@ -297,6 +320,13 @@ def run_benchmark(
             "revision": resolved_model_revision,
             "artifacts": model_artifacts,
             "dtype": str(next(tts.flow_model.parameters()).dtype),
+            "capabilities": {
+                "speaker_conditioning": tts.supports_voice_cloning,
+                "multilingual": tts.supports_multilingual,
+                "cross_lingual": tts.supports_cross_lingual,
+                "target_languages": list(tts.supported_languages),
+                "reference_languages": list(tts.supported_reference_languages),
+            },
         },
         "dacvae": {
             "hf_id": dacvae_hf_id,
@@ -313,6 +343,23 @@ def run_benchmark(
         },
         "configuration": {
             "text": text,
+            "language": language_pair.target,
+            "language_pair": {
+                "target": language_pair.target,
+                "reference": language_pair.reference,
+                "cross_lingual": language_pair.is_cross_lingual,
+            },
+            "reference_audio": (
+                file_metadata(Path(reference_audio), label=str(reference_audio))
+                if isinstance(reference_audio, (str, Path))
+                else {
+                    "kind": "tensor",
+                    "shape": list(reference_audio.shape),
+                    "sample_rate": reference_sample_rate,
+                }
+                if isinstance(reference_audio, torch.Tensor)
+                else None
+            ),
             "profile": profile,
             "requested_duration_s": duration,
             "actual_duration_s": audio.numel() / tts.sample_rate,

@@ -5,6 +5,14 @@ from __future__ import annotations
 import torch
 import torch.nn as nn
 
+from vyvotts.languages import (
+    DEFAULT_LANGUAGE,
+    language_from_id,
+    language_id,
+    normalize_language,
+    normalize_languages,
+)
+
 
 def resolve_speaker_training_options(
     config: dict,
@@ -38,6 +46,73 @@ def resolve_speaker_training_options(
     return use_speaker_conditioning, initialize_speaker_conditioning, speaker_patch_size
 
 
+def resolve_language_training_options(
+    config: dict,
+    *,
+    pretrained_checkpoint: str | None = None,
+) -> tuple[bool, bool, tuple[str, ...]]:
+    """Validate learned language-conditioning settings from a training config."""
+    use_language_conditioning = bool(config.get("use_language_conditioning", False))
+    initialize_language_conditioning = bool(config.get("initialize_language_conditioning", False))
+    supported_languages = normalize_languages(config.get("supported_languages"))
+    freeze_language_embedding = bool(config.get("freeze_language_embedding", False))
+
+    if initialize_language_conditioning and not use_language_conditioning:
+        raise ValueError(
+            "initialize_language_conditioning requires use_language_conditioning: true"
+        )
+    if not use_language_conditioning and supported_languages != ("en",):
+        raise ValueError(
+            "supported_languages beyond English require use_language_conditioning: true"
+        )
+    if initialize_language_conditioning and not pretrained_checkpoint:
+        raise ValueError(
+            "initialize_language_conditioning requires a monolingual pretrained_checkpoint."
+        )
+    if initialize_language_conditioning and freeze_language_embedding:
+        raise ValueError(
+            "A newly initialized language embedding must remain trainable; "
+            "set freeze_language_embedding: false."
+        )
+    if use_language_conditioning and not pretrained_checkpoint and freeze_language_embedding:
+        raise ValueError(
+            "A from-scratch language embedding must remain trainable; "
+            "set freeze_language_embedding: false."
+        )
+    return (
+        use_language_conditioning,
+        initialize_language_conditioning,
+        supported_languages,
+    )
+
+
+def resolve_reference_language_training_options(
+    config: dict,
+    *,
+    use_speaker_conditioning: bool,
+    use_language_conditioning: bool,
+    pretrained_checkpoint: str | None = None,
+) -> tuple[tuple[str, ...] | None, bool]:
+    """Validate explicit source-reference coverage for cross-lingual fine-tuning."""
+    configured_languages = config.get("supported_reference_languages")
+    initialize_capability = bool(config.get("initialize_cross_lingual_capability", False))
+    if configured_languages is None:
+        if initialize_capability:
+            raise ValueError(
+                "initialize_cross_lingual_capability requires supported_reference_languages."
+            )
+        return None, False
+
+    if not use_speaker_conditioning or not use_language_conditioning:
+        raise ValueError(
+            "supported_reference_languages requires both speaker and language conditioning."
+        )
+    supported_languages = normalize_languages(configured_languages)
+    if initialize_capability and not pretrained_checkpoint:
+        raise ValueError("initialize_cross_lingual_capability requires a pretrained_checkpoint.")
+    return supported_languages, initialize_capability
+
+
 def _dit_block_index(parameter_name: str) -> int | None:
     marker = "dit.blocks."
     if marker not in parameter_name:
@@ -52,6 +127,7 @@ def freeze_layers(model: nn.Module, config: dict) -> dict[str, float | int]:
     """Apply encoder and leading-DiT-block freezing from a training config."""
     freeze_text = bool(config.get("freeze_text_encoder", False))
     freeze_speaker = bool(config.get("freeze_speaker_encoder", False))
+    freeze_language = bool(config.get("freeze_language_embedding", False))
     freeze_first_n = int(config.get("freeze_first_n_layers", 0))
     if freeze_first_n < 0:
         raise ValueError("freeze_first_n_layers must be non-negative")
@@ -63,6 +139,7 @@ def freeze_layers(model: nn.Module, config: dict) -> dict[str, float | int]:
         should_freeze = (
             (freeze_text and "text_encoder" in name)
             or (freeze_speaker and "speaker_encoder" in name)
+            or (freeze_language and "language_embedding" in name)
             or (block_index is not None and block_index < freeze_first_n)
         )
         parameter.requires_grad = not should_freeze
@@ -84,6 +161,10 @@ def validate_tts_dataset(
     *,
     latent_size: int,
     use_speaker_conditioning: bool,
+    use_language_conditioning: bool = False,
+    supported_languages: tuple[str, ...] | list[str] | None = None,
+    supported_reference_languages: tuple[str, ...] | list[str] | None = None,
+    require_language_coverage: bool = False,
 ) -> None:
     """Fail before training when prepared latent rows have an unsafe schema."""
     if len(dataset) == 0:
@@ -100,6 +181,26 @@ def validate_tts_dataset(
             "Prepare references with the dataset API's speaker_id_column option "
             "or disable speaker conditioning."
         )
+    if use_language_conditioning and not {"language", "language_id"}.intersection(column_names):
+        raise ValueError(
+            "Language conditioning is enabled, but the dataset has no language or "
+            "language_id column."
+        )
+
+    supported = set(normalize_languages(supported_languages))
+    supported_references = (
+        set(normalize_languages(supported_reference_languages))
+        if supported_reference_languages is not None
+        else None
+    )
+    if supported_references is not None and not (
+        use_speaker_conditioning and use_language_conditioning
+    ):
+        raise ValueError(
+            "supported_reference_languages requires both speaker and language conditioning."
+        )
+    seen_languages: set[str] = set()
+    seen_reference_languages: set[str] = set()
 
     for index in range(len(dataset)):
         row = dataset[index]
@@ -115,6 +216,27 @@ def validate_tts_dataset(
             )
         if len(row["conditioning_ids"]) == 0:
             raise ValueError(f"Row {index} has empty conditioning_ids.")
+
+        if "language" in row:
+            row_language = normalize_language(row["language"])
+            if "language_id" in row and int(row["language_id"]) != language_id(row_language):
+                raise ValueError(f"Row {index} has conflicting language metadata.")
+        elif "language_id" in row:
+            row_language = language_from_id(int(row["language_id"])).code
+        else:
+            row_language = DEFAULT_LANGUAGE
+
+        if use_language_conditioning:
+            if row_language not in supported:
+                raise ValueError(
+                    f"Row {index} uses unsupported language {row_language!r}; "
+                    f"expected one of {sorted(supported)}."
+                )
+            seen_languages.add(row_language)
+        elif row_language != DEFAULT_LANGUAGE:
+            raise ValueError(
+                f"Row {index} uses language {row_language!r}, but language conditioning is disabled."
+            )
 
         if use_speaker_conditioning:
             reference = row.get("speaker_latents")
@@ -132,9 +254,53 @@ def validate_tts_dataset(
                     f"expected finite [{latent_size}, T>0]."
                 )
 
+            # Source-language metadata is intentionally validated separately
+            # from target language so cross-lingual rows cannot conflate them.
+            if "speaker_language" in row:
+                reference_language = normalize_language(row["speaker_language"])
+            elif "speaker_language_id" in row:
+                reference_language = language_from_id(int(row["speaker_language_id"])).code
+            else:
+                reference_language = row_language
+            if "speaker_language" in row and "speaker_language_id" in row:
+                if int(row["speaker_language_id"]) != language_id(reference_language):
+                    raise ValueError(f"Row {index} has conflicting speaker language metadata.")
+            if supported_references is None and reference_language != row_language:
+                raise ValueError(
+                    f"Row {index} is cross-lingual ({reference_language!r} reference, "
+                    f"{row_language!r} target) but supported_reference_languages is not declared."
+                )
+            if supported_references is not None:
+                if reference_language not in supported_references:
+                    raise ValueError(
+                        f"Row {index} uses unsupported reference language "
+                        f"{reference_language!r}; expected one of "
+                        f"{sorted(supported_references)}."
+                    )
+                seen_reference_languages.add(reference_language)
+
+    if require_language_coverage and use_language_conditioning and seen_languages != supported:
+        raise ValueError(
+            "Dataset target-language coverage does not match supported_languages: "
+            f"observed={sorted(seen_languages)}, declared={sorted(supported)}."
+        )
+    if (
+        require_language_coverage
+        and supported_references is not None
+        and seen_reference_languages != supported_references
+    ):
+        raise ValueError(
+            "Dataset reference-language coverage does not match "
+            "supported_reference_languages: "
+            f"observed={sorted(seen_reference_languages)}, "
+            f"declared={sorted(supported_references)}."
+        )
+
 
 __all__ = [
     "freeze_layers",
+    "resolve_language_training_options",
+    "resolve_reference_language_training_options",
     "resolve_speaker_training_options",
     "validate_tts_dataset",
 ]

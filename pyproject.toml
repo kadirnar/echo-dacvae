@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=69", "wheel"]
+requires = ["setuptools>=77", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -8,7 +8,8 @@ dynamic = ["version"]
 description = "Flow-matching text-to-speech toolkit using EchoDiT and DACVAE"
 readme = "README.md"
 requires-python = ">=3.10"
-license = { file = "LICENSE" }
+license = "MIT"
+license-files = ["LICENSE"]
 authors = [
     { name = "Vyvo Labs", email = "kadir.nar@hotmail.com" },
 ]
@@ -33,6 +34,8 @@ dependencies = [
     "soundfile",
     "torchaudio",
     "descript-audiotools>=0.7.2",
+    # Prevent legacy numba releases, which cannot install on supported Python versions.
+    "numba>=0.60",
     "tomli>=2.0; python_version < '3.11'",
 ]
 

@@ -20,6 +20,15 @@ from vyvotts.configuration import (
     validate_cache_dit_options,
 )
 from vyvotts.dacvae import load_dacvae
+from vyvotts.languages import (
+    DEFAULT_LANGUAGE,
+    CrossLingualUnsupportedError,
+    LanguagePair,
+    MultilingualUnsupportedError,
+    language_id,
+    normalize_languages,
+)
+from vyvotts.model_presets import get_model_preset
 from vyvotts.models.flow_matching import create_flow_matching_echodit
 from vyvotts.solvers.ode_solver import ODESolver
 from vyvotts.tokenization import TOTAL_VOCAB_SIZE, encode_tts_text
@@ -84,6 +93,14 @@ class FlowMatchingTTSInference:
         use_speaker_conditioning: bool | None = None,
         prefer_ema: bool = True,
         max_reference_seconds: float = 30.0,
+        use_language_conditioning: bool | None = None,
+        supported_languages: tuple[str, ...] | list[str] | None = None,
+        text_model_size: int = 768,
+        text_num_heads: int = 12,
+        text_intermediate_size: int = 3072,
+        timestep_embed_size: int = 256,
+        adaln_rank: int = 128,
+        norm_eps: float = 1e-6,
     ):
         self.device = torch.device(device if torch.cuda.is_available() else "cpu")
         self.latent_size = latent_size
@@ -118,6 +135,53 @@ class FlowMatchingTTSInference:
             )
         self.text_vocab_size = text_vocab_size
         self.supports_voice_cloning = bool(use_speaker_conditioning)
+
+        checkpoint_language = checkpoint.language_capability()
+        if use_language_conditioning is None:
+            use_language_conditioning = checkpoint_language.enabled
+        elif use_language_conditioning and not checkpoint_language.enabled:
+            raise MultilingualUnsupportedError(
+                "The selected checkpoint has no versioned language-conditioning state. "
+                "Train or select a multilingual checkpoint."
+            )
+        elif checkpoint_language.enabled and not use_language_conditioning:
+            raise MultilingualUnsupportedError(
+                "Language conditioning cannot be disabled for a checkpoint trained with it."
+            )
+        checkpoint_languages = checkpoint_language.supported_languages
+        if checkpoint_language.enabled:
+            if supported_languages is not None:
+                requested_languages = normalize_languages(supported_languages)
+                if requested_languages != checkpoint_languages:
+                    raise MultilingualUnsupportedError(
+                        "Requested supported_languages do not match the checkpoint metadata: "
+                        f"{requested_languages!r} != {checkpoint_languages!r}."
+                    )
+            resolved_languages = checkpoint_languages
+        else:
+            if supported_languages is not None:
+                requested_languages = normalize_languages(supported_languages)
+                if requested_languages != (DEFAULT_LANGUAGE,):
+                    raise MultilingualUnsupportedError(
+                        "A legacy checkpoint supports only English; "
+                        f"received supported_languages={requested_languages!r}."
+                    )
+            resolved_languages = (DEFAULT_LANGUAGE,)
+        self.uses_language_conditioning = bool(use_language_conditioning)
+        self.supported_languages = resolved_languages
+        self.supports_multilingual = len(resolved_languages) > 1
+        reference_language_capability = checkpoint.reference_language_capability()
+        self.supported_reference_languages = reference_language_capability.supported_languages
+        self.supports_cross_lingual = bool(
+            self.supports_voice_cloning
+            and self.uses_language_conditioning
+            and reference_language_capability.enabled
+            and any(
+                target != reference
+                for target in self.supported_languages
+                for reference in self.supported_reference_languages
+            )
+        )
         self.checkpoint_path = checkpoint.path
 
         # Load standalone tokenizer (tiktoken - NOT from any LLM)
@@ -136,18 +200,24 @@ class FlowMatchingTTSInference:
             num_heads=num_heads,
             intermediate_size=intermediate_size,  # Use explicit parameter
             text_vocab_size=text_vocab_size,
-            text_model_size=768,
+            text_model_size=text_model_size,
             text_num_layers=text_num_layers,
-            text_num_heads=12,
-            text_intermediate_size=3072,
+            text_num_heads=text_num_heads,
+            text_intermediate_size=text_intermediate_size,
             # Speaker encoder config
             speaker_patch_size=speaker_patch_size,
             speaker_model_size=speaker_model_size,
             speaker_num_layers=speaker_num_layers,
             speaker_num_heads=speaker_num_heads,
             speaker_intermediate_size=speaker_intermediate_size,
+            timestep_embed_size=timestep_embed_size,
+            adaln_rank=adaln_rank,
+            norm_eps=norm_eps,
             cfg_dropout=0.1,
             use_speaker_conditioning=use_speaker_conditioning,
+            use_language_conditioning=self.uses_language_conditioning,
+            supported_languages=self.supported_languages,
+            supported_reference_languages=self.supported_reference_languages or None,
         )
 
         # Load checkpoint
@@ -181,20 +251,94 @@ class FlowMatchingTTSInference:
         print("  Model: EchoDiT (built-in text encoder, no external LLM)")
         print("  Tokenizer: tiktoken cl100k_base (standalone)")
         print(f"  Voice cloning: {'available' if self.supports_voice_cloning else 'unavailable'}")
+        print(f"  Languages: {', '.join(self.supported_languages)}")
+        print(
+            "  Cross-lingual cloning: "
+            f"{'available' if self.supports_cross_lingual else 'unavailable'}"
+        )
+
+    @classmethod
+    def from_preset(cls, model_preset: str, **kwargs):
+        """Construct an inference runtime with one packaged architecture family."""
+        preset = get_model_preset(model_preset)
+        architecture = preset.model_kwargs()
+        conflicts = {
+            name: (kwargs[name], expected)
+            for name, expected in architecture.items()
+            if name in kwargs and kwargs[name] != expected
+        }
+        if conflicts:
+            details = ", ".join(
+                f"{name}={actual!r} (preset {expected!r})"
+                for name, (actual, expected) in conflicts.items()
+            )
+            raise ValueError(
+                f"Inference arguments conflict with model preset {model_preset!r}: {details}."
+            )
+        return cls(**{**architecture, **kwargs})
 
     def generation_profile(self, name: str = "quality") -> GenerationConfig:
         """Return one of the packaged, validated inference profiles."""
         return self.settings.profile(name)
 
-    def _prepare_conditioning(self, text: str) -> torch.Tensor:
+    def _prepare_conditioning(self, text: str, language: str | None = None) -> torch.Tensor:
         if not text or not text.strip():
             raise ValueError("text must contain at least one non-whitespace character.")
         token_ids = encode_tts_text(
             text.strip(),
             self.tokenizer,
             vocab_size=getattr(self, "text_vocab_size", None),
+            language=language,
         )
         return torch.tensor([token_ids], dtype=torch.long, device=self.device)
+
+    def _resolve_language_pair(
+        self,
+        language: str | None,
+        reference_language: str | None,
+        *,
+        has_reference: bool,
+    ) -> LanguagePair:
+        """Validate independent target-text and source-reference languages."""
+        pair = LanguagePair.resolve(
+            language,
+            reference_language,
+            has_reference=has_reference,
+        )
+        supported = getattr(self, "supported_languages", (DEFAULT_LANGUAGE,))
+        if pair.target not in supported:
+            raise MultilingualUnsupportedError(
+                f"Checkpoint {self.checkpoint_path.name!r} does not support target language "
+                f"{pair.target!r}. Supported languages: {', '.join(supported)}."
+            )
+        if pair.is_cross_lingual and not getattr(self, "supports_voice_cloning", False):
+            raise VoiceCloningUnsupportedError(
+                "Cross-lingual synthesis requires a speaker-conditioned checkpoint."
+            )
+        if pair.is_cross_lingual:
+            supported_references = getattr(self, "supported_reference_languages", ())
+            if not getattr(self, "supports_cross_lingual", False):
+                raise CrossLingualUnsupportedError(
+                    "The checkpoint does not declare trained cross-lingual reference coverage. "
+                    "Same-language cloning remains available when speaker conditioning is enabled."
+                )
+            if pair.reference not in supported_references:
+                raise CrossLingualUnsupportedError(
+                    f"Checkpoint {self.checkpoint_path.name!r} does not support reference "
+                    f"language {pair.reference!r}. Supported reference languages: "
+                    f"{', '.join(supported_references)}."
+                )
+        return pair
+
+    def _language_ids(self, pair: LanguagePair) -> torch.Tensor | None:
+        """Create target-language conditioning without coupling it to the speaker."""
+        if not getattr(self, "uses_language_conditioning", False):
+            return None
+        return torch.tensor(
+            [language_id(pair.target)],
+            dtype=torch.long,
+            device=self.device,
+        )
 
     def estimate_duration(self, text: str, duration: float | None = None) -> float:
         """Estimate output length with the packaged, bounded duration policy."""
@@ -361,6 +505,8 @@ class FlowMatchingTTSInference:
         reference_audio: AudioReference | None = None,
         reference_sample_rate: int | None = None,
         speaker_latent: torch.Tensor | None = None,
+        language: str | None = None,
+        reference_language: str | None = None,
     ) -> torch.Tensor:
         """
         Synthesize speech from text.
@@ -386,11 +532,20 @@ class FlowMatchingTTSInference:
             reference_sample_rate: Required when reference_audio is a tensor
             speaker_latent: Pre-encoded speaker reference, mutually exclusive
                 with reference_audio
+            language: Target text/speech language (defaults to English)
+            reference_language: Source language spoken in the reference audio;
+                defaults to ``language`` for backward-compatible same-language cloning
 
         Returns:
             Audio waveform tensor [samples]
         """
-        conditioning_ids = self._prepare_conditioning(text)
+        language_pair = self._resolve_language_pair(
+            language,
+            reference_language,
+            has_reference=reference_audio is not None or speaker_latent is not None,
+        )
+        conditioning_ids = self._prepare_conditioning(text, language_pair.target)
+        language_ids = self._language_ids(language_pair)
         speaker_latent = self._resolve_speaker_latent(
             reference_audio=reference_audio,
             reference_sample_rate=reference_sample_rate,
@@ -457,6 +612,7 @@ class FlowMatchingTTSInference:
                 # Other
                 conditioning_mask=None,
                 speaker_latent=speaker_latent,
+                language_ids=language_ids,
                 fuse_cfg_branches=cache_mode == "cache_dit",
                 show_progress=show_progress,
                 device=self.device,
@@ -489,6 +645,8 @@ class FlowMatchingTTSInference:
         reference_audio: AudioReference | None = None,
         reference_sample_rate: int | None = None,
         speaker_latent: torch.Tensor | None = None,
+        language: str | None = None,
+        reference_language: str | None = None,
     ) -> torch.Tensor:
         """Synthesize using one named or custom typed generation profile."""
         return self.synthesize(
@@ -511,6 +669,8 @@ class FlowMatchingTTSInference:
             reference_audio=reference_audio,
             reference_sample_rate=reference_sample_rate,
             speaker_latent=speaker_latent,
+            language=language,
+            reference_language=reference_language,
         )
 
     def synthesize_batch(
@@ -520,6 +680,7 @@ class FlowMatchingTTSInference:
         cfg_scale: float = 2.0,
         solver: str = "euler",
         max_duration: float = 10.0,
+        languages: str | list[str] | tuple[str, ...] | None = None,
     ) -> list[torch.Tensor]:
         """
         Synthesize multiple texts in batch.
@@ -537,8 +698,15 @@ class FlowMatchingTTSInference:
         minimum_duration = self.settings.duration.minimum_seconds
         if max_duration < minimum_duration:
             raise ValueError(f"max_duration must be at least {minimum_duration:g} seconds.")
+        if languages is None or isinstance(languages, str):
+            selected_languages = [languages] * len(texts)
+        else:
+            selected_languages = list(languages)
+            if len(selected_languages) != len(texts):
+                raise ValueError("languages must contain one entry per text.")
+
         audios = []
-        for text in texts:
+        for text, language in zip(texts, selected_languages):
             duration = min(self.estimate_duration(text), max_duration)
             audio = self.synthesize(
                 text=text,
@@ -547,6 +715,7 @@ class FlowMatchingTTSInference:
                 solver=solver,
                 duration=duration,
                 show_progress=False,
+                language=language,
             )
             audios.append(audio)
 
@@ -588,6 +757,8 @@ class FlowMatchingTTSInference:
         reference_audio: AudioReference | None = None,
         reference_sample_rate: int | None = None,
         speaker_latent: torch.Tensor | None = None,
+        language: str | None = None,
+        reference_language: str | None = None,
     ):
         audio = self.synthesize(
             text=text,
@@ -609,5 +780,7 @@ class FlowMatchingTTSInference:
             reference_audio=reference_audio,
             reference_sample_rate=reference_sample_rate,
             speaker_latent=speaker_latent,
+            language=language,
+            reference_language=reference_language,
         )
         self.save_audio(audio, output_path)

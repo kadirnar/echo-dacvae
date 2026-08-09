@@ -12,6 +12,7 @@ dacvae_latent_dim: 128  # Actual DACVAE latent dimension (verified from data)
 dacvae_sample_rate: 48000
 
 # EchoDiT Main Model (~1B parameters)
+model_preset: "xlarge"    # tiny, small, medium, large, or xlarge
 model_size: 1024           # Main model hidden dimension
 num_layers: 24             # Number of DiT blocks
 num_heads: 16              # Attention heads
@@ -31,6 +32,14 @@ speaker_num_layers: 4      # Speaker encoder depth
 speaker_num_heads: 8       # Speaker encoder attention heads
 speaker_intermediate_size: 2048  # Speaker encoder MLP size
 use_speaker_conditioning: false  # Enable only with a validated speaker_latents dataset
+
+# Target-language conditioning. Enable this for multilingual training and list
+# only languages actually represented in the paired text/audio dataset.
+use_language_conditioning: false
+supported_languages: ["en"]
+# Set only for speaker-conditioned multilingual data. This exact source-audio
+# language set is stored in the checkpoint and gates cross-lingual inference.
+supported_reference_languages: null
 
 # Conditioning
 timestep_embed_size: 256   # Timestep embedding dimension
@@ -81,6 +90,7 @@ learning_rate: 1.0e-4
 weight_decay: 0.01
 warmup_steps: 2000
 gradient_accumulation_steps: 4  # Effective batch = 32 * 4 = 128
+ddp_bucket_cap_mb: 25      # DDP gradient bucket size per process
 max_grad_norm: 1.0
 save_steps: 2000
 logging_steps: 10
@@ -89,6 +99,7 @@ eval_steps: 1000
 # Layer Freezing Configuration (for pretraining)
 freeze_text_encoder: false     # Set to true to freeze text encoder (default: false = train text encoder)
 freeze_speaker_encoder: false  # A from-scratch speaker encoder must remain trainable
+freeze_language_embedding: false  # A new language embedding must remain trainable
 freeze_first_n_layers: 0       # Number of first DiT layers to freeze (default: 0 = none frozen)
 
 # Dataset Mixing

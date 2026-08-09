@@ -69,6 +69,22 @@ class TokenizationTest(unittest.TestCase):
             max(tokenization.EMOTION_TAGS.values()) + 1,
         )
 
+    def test_language_is_validated_without_changing_unicode_tokens(self):
+        canonical = tokenization.encode_tts_text(
+            "Merhaba 世界",
+            self.tokenizer,
+            language="tr",
+        )
+        alias = tokenization.encode_tts_text(
+            "Merhaba 世界",
+            self.tokenizer,
+            language="Turkish",
+        )
+
+        self.assertEqual(canonical, alias)
+        with self.assertRaisesRegex(ValueError, "Unsupported language"):
+            tokenization.encode_tts_text("encodable text", self.tokenizer, language="xx")
+
 
 if __name__ == "__main__":
     unittest.main()

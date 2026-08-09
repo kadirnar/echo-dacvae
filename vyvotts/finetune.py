@@ -1,17 +1,20 @@
 import os
 
 import torch
-import torch.distributed as dist
 import torch.nn as nn
 from huggingface_hub import HfApi
 
 from vyvotts.checkpoint import load_pretrained_checkpoint
 from vyvotts.dacvae import load_dacvae
 from vyvotts.dataset.data_collator import FlowMatchingDataCollator
+from vyvotts.distributed import cleanup_distributed, initialize_distributed
 from vyvotts.losses.flow_matching_loss import FlowMatchingLoss
+from vyvotts.model_presets import resolve_model_architecture
 from vyvotts.models.flow_matching import create_flow_matching_echodit
 from vyvotts.training_utils import (
     freeze_layers,
+    resolve_language_training_options,
+    resolve_reference_language_training_options,
     resolve_speaker_training_options,
     validate_tts_dataset,
 )
@@ -127,6 +130,7 @@ class EchoDiTFineTuner(Trainer):
         latent_mask = inputs.get("latent_mask", None)
         speaker_latent = inputs.get("speaker_latents", None)
         speaker_mask = inputs.get("speaker_mask", None)
+        language_ids = inputs.get("language_ids", None)
 
         loss = self.flow_loss_fn(
             model=model,
@@ -136,6 +140,7 @@ class EchoDiTFineTuner(Trainer):
             latent_mask=latent_mask,
             speaker_latent=speaker_latent,
             speaker_mask=speaker_mask,
+            language_ids=language_ids,
         )
 
         # Update EMA (on all GPUs for parallel training)
@@ -179,7 +184,7 @@ class EchoDiTFineTuner(Trainer):
         flow_model_dir = os.path.join(output_dir, "flow_model")
         os.makedirs(flow_model_dir, exist_ok=True)
 
-        if not dist.is_initialized() or dist.get_rank() == 0:
+        if self.is_world_process_zero():
             # Get the underlying model
             model_to_save = (
                 self.flow_model.module if hasattr(self.flow_model, "module") else self.flow_model
@@ -225,29 +230,17 @@ def finetune(
     with open(config_path, encoding="utf-8") as f:
         config = yaml.safe_load(f)
 
-    # Initialize distributed training FIRST (before any CUDA operations)
-    local_rank = int(os.environ.get("LOCAL_RANK", 0))
-    world_size = int(os.environ.get("WORLD_SIZE", 1))
-
-    if world_size > 1:
-        # Set device BEFORE any CUDA operations
-        torch.cuda.set_device(local_rank)
-        device = torch.device(f"cuda:{local_rank}")
-
-        # Initialize process group if not already done
-        if not dist.is_initialized():
-            dist.init_process_group(backend="nccl")
-
-        is_main = local_rank == 0
-    else:
-        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-        is_main = True
+    # Select LOCAL_RANK before allocating the model, EMA, or validation codec.
+    process = initialize_distributed()
+    local_rank = process.local_rank
+    device = process.device()
+    is_main = process.is_main_process
 
     if is_main:
         print("=" * 80)
         print("EchoDiT Fine-tuning")
         print("=" * 80)
-        print(f"World size: {world_size}")
+        print(f"World size: {process.world_size}")
 
     print(f"[Rank {local_rank}] Device: {device}")
 
@@ -265,32 +258,45 @@ def finetune(
         config,
         pretrained_checkpoint=pretrained_path,
     )
+    (
+        use_language_conditioning,
+        initialize_language_conditioning,
+        supported_languages,
+    ) = resolve_language_training_options(
+        config,
+        pretrained_checkpoint=pretrained_path,
+    )
+    (
+        supported_reference_languages,
+        initialize_cross_lingual_capability,
+    ) = resolve_reference_language_training_options(
+        config,
+        use_speaker_conditioning=use_speaker_conditioning,
+        use_language_conditioning=use_language_conditioning,
+        pretrained_checkpoint=pretrained_path,
+    )
+    architecture = resolve_model_architecture(config)
     flow_model = create_flow_matching_echodit(
         latent_size=config["dacvae_latent_dim"],
-        model_size=config["model_size"],
-        num_layers=config["num_layers"],
-        num_heads=config["num_heads"],
-        intermediate_size=config["intermediate_size"],
         text_vocab_size=config["text_vocab_size"],
-        text_model_size=config["text_model_size"],
-        text_num_layers=config["text_num_layers"],
-        text_num_heads=config["text_num_heads"],
-        text_intermediate_size=config["text_intermediate_size"],
         speaker_patch_size=speaker_patch_size,
-        speaker_model_size=config.get("speaker_model_size", 512),
-        speaker_num_layers=config.get("speaker_num_layers", 4),
-        speaker_num_heads=config.get("speaker_num_heads", 8),
-        speaker_intermediate_size=config.get("speaker_intermediate_size", 2048),
-        timestep_embed_size=config.get("timestep_embed_size", 256),
-        adaln_rank=config.get("adaln_rank", 128),
+        **architecture.model_kwargs(),
         norm_eps=config.get("norm_eps", 1e-6),
         cfg_dropout=config["cfg_dropout"],
         cfg_dropout_text=config.get("cfg_dropout_text", 0.1),
         cfg_dropout_speaker=config.get("cfg_dropout_speaker", 0.1),
         use_speaker_conditioning=use_speaker_conditioning,
+        use_language_conditioning=use_language_conditioning,
+        supported_languages=supported_languages,
+        supported_reference_languages=supported_reference_languages,
     )
     if is_main:
         print(f"Speaker conditioning: {'ENABLED' if use_speaker_conditioning else 'DISABLED'}")
+        print(
+            "Language conditioning: "
+            f"{'ENABLED' if use_language_conditioning else 'DISABLED'} "
+            f"({', '.join(supported_languages)})"
+        )
 
     # Load pretrained checkpoint (on CPU to avoid GPU 0 memory spike)
     if pretrained_path:
@@ -300,6 +306,8 @@ def finetune(
             pretrained_path,
             strict=not initialize_speaker_conditioning,
             initialize_speaker_conditioning=initialize_speaker_conditioning,
+            initialize_language_conditioning=initialize_language_conditioning,
+            initialize_cross_lingual_capability=initialize_cross_lingual_capability,
         )
         if is_main:
             print("Pretrained checkpoint loaded successfully!")
@@ -373,6 +381,10 @@ def finetune(
         ds_tts,
         latent_size=config["dacvae_latent_dim"],
         use_speaker_conditioning=use_speaker_conditioning,
+        use_language_conditioning=use_language_conditioning,
+        supported_languages=supported_languages,
+        supported_reference_languages=supported_reference_languages,
+        require_language_coverage=True,
     )
 
     if is_main:
@@ -401,7 +413,7 @@ def finetune(
         max_grad_norm=config.get("max_grad_norm", 0.5),
         logging_steps=config.get("logging_steps", 10),
         save_steps=config.get("save_steps", 1000),
-        bf16=True,
+        bf16=config.get("mixed_precision", "bf16") == "bf16",
         report_to="wandb",
         remove_unused_columns=False,
         lr_scheduler_type=config.get("lr_scheduler_type", "cosine"),
@@ -414,7 +426,7 @@ def finetune(
         # DDP optimization
         ddp_find_unused_parameters=False,
         ddp_bucket_cap_mb=25,  # Smaller buckets for large models
-        local_rank=local_rank,
+        local_rank=process.trainer_local_rank,
     )
 
     # Initialize trainer
@@ -447,5 +459,5 @@ def finetune(
         print("=" * 80)
 
     # Cleanup distributed
-    if dist.is_initialized():
-        dist.destroy_process_group()
+    if process.is_distributed:
+        cleanup_distributed()

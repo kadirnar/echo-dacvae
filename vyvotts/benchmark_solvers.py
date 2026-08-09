@@ -24,6 +24,7 @@ from vyvotts.checkpoint import (
 from vyvotts.configuration import SOLVER_NFE_PER_STEP, SOLVERS, load_inference_settings
 from vyvotts.dacvae import DACVAE_BACKENDS
 from vyvotts.inference_realtime import RealtimeTTSInference
+from vyvotts.languages import DEFAULT_LANGUAGE, normalize_language
 from vyvotts.quality import audio_metrics, evaluate_audio_file
 
 
@@ -84,6 +85,7 @@ def compare_solvers(
     dacvae_backend: str = "bundled",
     device: str = "cuda",
     text: str = "The quick brown fox jumps over the lazy dog.",
+    language: str = DEFAULT_LANGUAGE,
     profile: str = "fast",
     num_steps: int | None = None,
     nfe_budget: int | None = None,
@@ -128,6 +130,7 @@ def compare_solvers(
         )
 
     requested_checkpoint = str(checkpoint)
+    language = normalize_language(language)
     requested_dacvae_model = str(dacvae_model)
     output_path = Path(output)
     markdown_path = Path(markdown)
@@ -178,6 +181,7 @@ def compare_solvers(
                 config=config,
                 duration=duration,
                 return_timing=True,
+                language=language,
             )
             row = {"run": index + 1, **timings}
             if index < warmup_runs:
@@ -202,7 +206,11 @@ def compare_solvers(
             name: summarize([float(row[name]) for row in measurements]) for name in timing_names
         }
         median_rtf = summary["ttfa"]["median_s"] / (audio.numel() / tts.sample_rate)
-        quality = evaluate_audio_file(audio_path, text, device=device) if evaluate_asr else None
+        quality = (
+            evaluate_audio_file(audio_path, text, device=device, language=language)
+            if evaluate_asr
+            else None
+        )
         solver_results[solver] = {
             "num_steps": solver_steps,
             "nfe": solver_steps * evaluations_per_step,
@@ -278,6 +286,13 @@ def compare_solvers(
             "revision": model_revision or _hub_revision(resolved_model_hf_id),
             "artifacts": model_artifacts,
             "dtype": str(next(tts.flow_model.parameters()).dtype),
+            "capabilities": {
+                "speaker_conditioning": tts.supports_voice_cloning,
+                "multilingual": tts.supports_multilingual,
+                "cross_lingual": tts.supports_cross_lingual,
+                "target_languages": list(tts.supported_languages),
+                "reference_languages": list(tts.supported_reference_languages),
+            },
         },
         "dacvae": {
             "hf_id": dacvae_hf_id,
@@ -294,6 +309,12 @@ def compare_solvers(
         },
         "configuration": {
             "text": text,
+            "language": language,
+            "language_pair": {
+                "target": language,
+                "reference": None,
+                "cross_lingual": False,
+            },
             "profile": profile,
             "num_steps": base_config.num_steps if nfe_budget is None else None,
             "nfe_budget": nfe_budget,

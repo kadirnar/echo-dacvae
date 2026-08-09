@@ -1,9 +1,7 @@
 import os
-import random
 import shutil
 import warnings
 from collections import defaultdict
-from datetime import timedelta
 
 import numpy as np
 import tiktoken
@@ -15,6 +13,15 @@ from huggingface_hub import snapshot_download
 from tqdm import tqdm
 
 from vyvotts.dacvae import load_dacvae
+from vyvotts.dataset.speaker_references import (
+    collect_reference_audio_with_language,
+    select_reference_indices,
+)
+from vyvotts.distributed import (
+    cleanup_distributed as cleanup_process_group,
+)
+from vyvotts.distributed import initialize_distributed, shard_indices
+from vyvotts.languages import DEFAULT_LANGUAGE, normalize_language
 from vyvotts.tokenization import (
     PAD_TOKEN,
     START_OF_TEXT,
@@ -28,28 +35,14 @@ warnings.filterwarnings("ignore", category=FutureWarning)
 
 
 def setup_distributed():
-    """Setup distributed training if available."""
-    if "LOCAL_RANK" in os.environ:
-        local_rank = int(os.environ["LOCAL_RANK"])
-        world_size = int(os.environ.get("WORLD_SIZE", 1))
-
-        os.environ.setdefault("NCCL_TIMEOUT", "7200")
-
-        torch.cuda.set_device(local_rank)
-        dist.init_process_group(
-            backend="nccl",
-            timeout=timedelta(hours=2),
-        )
-
-        return local_rank, world_size, True
-    return 0, 1, False
+    """Select this torchrun process's GPU before loading DACVAE."""
+    process = initialize_distributed()
+    return process.local_rank, process.world_size, process.is_distributed
 
 
 def cleanup_distributed():
-    """Cleanup distributed training."""
-    if dist.is_initialized():
-        dist.barrier()
-        dist.destroy_process_group()
+    """Synchronize all data workers and release their process group."""
+    cleanup_process_group()
 
 
 class DatasetPreparer:
@@ -61,6 +54,7 @@ class DatasetPreparer:
         device: str,
         max_speaker_ref_seconds: int = 120,
         dacvae_backend: str = "bundled",
+        language: str = DEFAULT_LANGUAGE,
     ):
         self.device = device
         self.max_speaker_ref_seconds = max_speaker_ref_seconds
@@ -72,6 +66,7 @@ class DatasetPreparer:
         )
         self.sample_rate = self.dacvae.sample_rate
         self.max_speaker_ref_samples = max_speaker_ref_seconds * self.sample_rate
+        self.language = normalize_language(language)
 
         self.tokenizer = tiktoken.get_encoding("cl100k_base")
 
@@ -143,7 +138,7 @@ class DatasetPreparer:
         latents = self.dacvae.encode(speaker_audio)
         return latents.squeeze(0).cpu().numpy()
 
-    def tokenize_text(self, text: str) -> list:
+    def tokenize_text(self, text: str, language: str | None = None) -> list:
         """
         Tokenize text with special tokens and emotion tags.
 
@@ -155,9 +150,16 @@ class DatasetPreparer:
             "Hello <laugh> how are you?" ->
             [START_OF_HUMAN, ..hello tokens.., LAUGH_TOKEN, ..how are you tokens.., END_OF_HUMAN, START_OF_AI, START_OF_SPEECH]
         """
-        return encode_tts_text(text, self.tokenizer)
+        return encode_tts_text(text, self.tokenizer, language=language or self.language)
 
-    def process_sample(self, sample: dict, speaker_ref_audio: list = None) -> dict:
+    def process_sample(
+        self,
+        sample: dict,
+        speaker_ref_audio: list = None,
+        *,
+        language: str | None = None,
+        speaker_language: str | None = None,
+    ) -> dict:
         """
         Process a single sample with standard text/audio format.
 
@@ -169,6 +171,8 @@ class DatasetPreparer:
             sample: Dataset sample
             speaker_ref_audio: List of (audio_array, sample_rate) tuples for speaker reference
         """
+        target_language = normalize_language(language or self.language)
+        reference_language = normalize_language(speaker_language or target_language)
         try:
             audio_data = sample.get("audio")
             if audio_data is None or not isinstance(audio_data, dict):
@@ -189,11 +193,12 @@ class DatasetPreparer:
                 return None
 
             latents = self.extract_latents(audio, sr)
-            conditioning_ids = self.tokenize_text(text)
+            conditioning_ids = self.tokenize_text(text, target_language)
 
             result = {
                 "latents": latents,
                 "conditioning_ids": conditioning_ids,
+                "language": target_language,
             }
 
             # Extract speaker reference latents if provided
@@ -201,6 +206,7 @@ class DatasetPreparer:
                 speaker_latents = self.extract_speaker_latents(speaker_ref_audio)
                 if speaker_latents is not None:
                     result["speaker_latents"] = speaker_latents
+                    result["speaker_language"] = reference_language
 
             return result
         except Exception:
@@ -218,6 +224,10 @@ def prepare_dataset(
     speaker_id_column: str = "speaker_id",
     max_speaker_ref_seconds: int = 120,
     dacvae_backend: str = "bundled",
+    language: str = DEFAULT_LANGUAGE,
+    language_column: str | None = None,
+    max_reference_utterances: int = 5,
+    reference_seed: int = 1234,
 ):
     """Prepare a HuggingFace dataset with distributed processing support."""
     local_rank, world_size, is_distributed = setup_distributed()
@@ -259,6 +269,7 @@ def prepare_dataset(
         device=device,
         max_speaker_ref_seconds=max_speaker_ref_seconds,
         dacvae_backend=dacvae_backend,
+        language=language,
     )
 
     if is_main:
@@ -284,7 +295,7 @@ def prepare_dataset(
             )
 
     if is_distributed:
-        indices = list(range(rank, len(ds), world_size))
+        indices = list(shard_indices(len(ds), rank=rank, world_size=world_size))
         ds_shard = ds.select(indices)
         # Map original indices for speaker reference lookup
         shard_to_original = {i: indices[i] for i in range(len(indices))}
@@ -300,32 +311,39 @@ def prepare_dataset(
         try:
             example = ds_shard[i]
             original_idx = shard_to_original[i]
+            target_language = normalize_language(
+                example.get(language_column, language) if language_column else language
+            )
 
             # Get speaker reference audio if using speaker-ID training
             speaker_ref_audio = None
+            speaker_reference_language = target_language
             if use_speaker_id and speaker_to_indices is not None:
                 speaker_id = example.get(speaker_id_column)
                 if speaker_id is not None and speaker_id in speaker_to_indices:
-                    # Get other samples from same speaker (excluding current)
-                    same_speaker_indices = [
-                        idx for idx in speaker_to_indices[speaker_id] if idx != original_idx
-                    ]
+                    ref_indices = select_reference_indices(
+                        speaker_to_indices,
+                        speaker_id=speaker_id,
+                        target_index=original_idx,
+                        maximum_utterances=max_reference_utterances,
+                        seed=reference_seed,
+                    )
+                    speaker_ref_audio, speaker_reference_language = (
+                        collect_reference_audio_with_language(
+                            ds,
+                            ref_indices,
+                            audio_column="audio",
+                            language_column=language_column,
+                            fallback_language=target_language,
+                        )
+                    )
 
-                    if same_speaker_indices:
-                        # Randomly select reference samples
-                        num_refs = min(5, len(same_speaker_indices))
-                        ref_indices = random.sample(same_speaker_indices, num_refs)
-
-                        speaker_ref_audio = []
-                        for ref_idx in ref_indices:
-                            ref_sample = ds[ref_idx]
-                            ref_audio_data = ref_sample.get("audio")
-                            if ref_audio_data and "array" in ref_audio_data:
-                                ref_audio = np.array(ref_audio_data["array"])
-                                ref_sr = ref_audio_data.get("sampling_rate", preparer.sample_rate)
-                                speaker_ref_audio.append((ref_audio, ref_sr))
-
-            result = preparer.process_sample(example, speaker_ref_audio)
+            result = preparer.process_sample(
+                example,
+                speaker_ref_audio,
+                language=target_language,
+                speaker_language=speaker_reference_language,
+            )
             if result is not None:
                 processed_examples.append(result)
             else:

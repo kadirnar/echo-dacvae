@@ -1,6 +1,10 @@
-import audiotools
+"""DACVAE backend API with the bundled codec imported only when requested."""
 
-from . import model, nn
+from __future__ import annotations
+
+from importlib import import_module
+from typing import Any
+
 from .loader import (
     DACVAE_BACKENDS,
     DEFAULT_DACVAE_BACKEND,
@@ -10,10 +14,6 @@ from .loader import (
     load_dacvae,
     resolve_dacvae_backend,
 )
-from .model import DACVAE
-
-audiotools.ml.BaseModel.INTERN += ["dacvae.**"]
-audiotools.ml.BaseModel.EXTERN += ["einops"]
 
 __version__ = "1.0.0"
 __model_version__ = "latest"
@@ -30,3 +30,19 @@ __all__ = [
     "nn",
     "resolve_dacvae_backend",
 ]
+
+
+def __getattr__(name: str) -> Any:
+    """Load the audiotools-backed codec implementation only when it is used."""
+    if name == "DACVAE":
+        value = getattr(import_module("vyvotts.dacvae.model"), name)
+    elif name in {"model", "nn"}:
+        value = import_module(f"vyvotts.dacvae.{name}")
+    else:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    globals()[name] = value
+    return value
+
+
+def __dir__() -> list[str]:
+    return sorted(__all__)

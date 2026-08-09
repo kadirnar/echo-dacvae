@@ -1,3 +1,10 @@
+"""Dataset APIs with training-only preparation modules loaded lazily."""
+
+from __future__ import annotations
+
+from importlib import import_module
+from typing import Any
+
 from vyvotts.tokenization import (
     END_OF_AI,
     END_OF_HUMAN,
@@ -17,32 +24,33 @@ from .data_collator import (
     SimpleTTSCollator,
     create_data_collator,
 )
-from .emilia_prepare import (
-    EmiliaPreparer,
-    merge_parts,
-    prepare_emilia_dataset,
-)
-from .finetune_prepare import prepare_finetune_dataset
-from .prepare import (
-    DatasetPreparer,
-    prepare_dataset,
-)
+
+_LAZY_EXPORTS = {
+    "DatasetPreparer": ("vyvotts.dataset.prepare", "DatasetPreparer"),
+    "prepare_dataset": ("vyvotts.dataset.prepare", "prepare_dataset"),
+    "EmiliaPreparer": ("vyvotts.dataset.emilia_prepare", "EmiliaPreparer"),
+    "prepare_emilia_dataset": (
+        "vyvotts.dataset.emilia_prepare",
+        "prepare_emilia_dataset",
+    ),
+    "merge_parts": ("vyvotts.dataset.emilia_prepare", "merge_parts"),
+    "prepare_finetune_dataset": (
+        "vyvotts.dataset.finetune_prepare",
+        "prepare_finetune_dataset",
+    ),
+}
 
 __all__ = [
-    # Standard dataset preparation
     "DatasetPreparer",
     "prepare_dataset",
-    # Emilia dataset preparation
     "EmiliaPreparer",
     "prepare_emilia_dataset",
     "merge_parts",
     "prepare_finetune_dataset",
-    # Data collators
     "FlowMatchingDataCollator",
     "SimpleTextCollator",
     "SimpleTTSCollator",
     "create_data_collator",
-    # Tokenization constants
     "TOKENIZER_LENGTH",
     "START_OF_TEXT",
     "END_OF_TEXT",
@@ -54,3 +62,18 @@ __all__ = [
     "END_OF_AI",
     "PAD_TOKEN",
 ]
+
+
+def __getattr__(name: str) -> Any:
+    """Import dataset preparation dependencies only for preparation calls."""
+    try:
+        module_name, attribute_name = _LAZY_EXPORTS[name]
+    except KeyError as exc:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}") from exc
+    value = getattr(import_module(module_name), attribute_name)
+    globals()[name] = value
+    return value
+
+
+def __dir__() -> list[str]:
+    return sorted(__all__)

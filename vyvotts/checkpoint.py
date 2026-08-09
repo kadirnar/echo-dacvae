@@ -11,7 +11,17 @@ from typing import Any
 
 import torch
 
-from vyvotts.voice import SPEAKER_CONDITIONING_VERSION, SPEAKER_PATCH_LAYOUT_VERSION
+from vyvotts.languages import (
+    LANGUAGE_CONDITIONING_VERSION,
+    LANGUAGE_COUNT,
+    LANGUAGE_REGISTRY_VERSION,
+    language_from_id,
+)
+from vyvotts.voice import (
+    CROSS_LINGUAL_CAPABILITY_VERSION,
+    SPEAKER_CONDITIONING_VERSION,
+    SPEAKER_PATCH_LAYOUT_VERSION,
+)
 
 MAIN_MODEL_HF_ID = "Vyvo/echo-ft"
 MAIN_MODEL_REVISION = "5eebf2d761495948c04194bf465c817a749ad45d"
@@ -26,10 +36,212 @@ SPEAKER_STATE_KEYS = {
     "speaker_patch_layout_version",
     "speaker_patch_size_metadata",
 }
+LANGUAGE_EMBEDDING_KEY = "dit.text_encoder.language_embedding.weight"
+LANGUAGE_STATE_KEYS = {
+    LANGUAGE_EMBEDDING_KEY,
+    "language_conditioning_version",
+    "language_registry_version",
+    "language_count_metadata",
+    "supported_language_ids_metadata",
+}
+CROSS_LINGUAL_STATE_KEYS = {
+    "cross_lingual_capability_version",
+    "reference_language_registry_version",
+    "supported_reference_language_ids_metadata",
+}
 
 
 class LegacySpeakerCheckpointError(RuntimeError):
     """Raised when speaker weights predate the versioned patch layout."""
+
+
+class LegacyLanguageCheckpointError(RuntimeError):
+    """Raised when language-conditioned weights lack stable registry metadata."""
+
+
+class LegacyCrossLingualCheckpointError(RuntimeError):
+    """Raised when reference-language capability metadata is incomplete or invalid."""
+
+
+@dataclass(frozen=True)
+class LanguageCheckpointInfo:
+    """Validated multilingual capability stored in one checkpoint."""
+
+    enabled: bool
+    supported_languages: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class ReferenceLanguageCheckpointInfo:
+    """Validated reference-audio language coverage stored in one checkpoint."""
+
+    enabled: bool
+    supported_languages: tuple[str, ...] = ()
+
+
+def _scalar_metadata(
+    state_dict: Mapping[str, torch.Tensor],
+    key: str,
+    error_type: type[RuntimeError],
+) -> int:
+    value = state_dict[key]
+    if not isinstance(value, torch.Tensor) or value.numel() != 1:
+        raise error_type(f"Checkpoint metadata {key!r} must be a scalar tensor.")
+    return int(value.item())
+
+
+def _language_id_metadata(
+    state_dict: Mapping[str, torch.Tensor],
+    key: str,
+    error_type: type[RuntimeError],
+) -> tuple[int, ...]:
+    value = state_dict[key]
+    integer_dtypes = {
+        torch.int8,
+        torch.int16,
+        torch.int32,
+        torch.int64,
+        torch.uint8,
+    }
+    if not isinstance(value, torch.Tensor) or value.ndim != 1 or value.dtype not in integer_dtypes:
+        raise error_type(f"Checkpoint metadata {key!r} must be a rank-1 integer tensor.")
+    ids = tuple(int(item) for item in value.tolist())
+    if not ids or len(set(ids)) != len(ids):
+        raise error_type(f"Checkpoint metadata {key!r} must be non-empty and unique.")
+    return ids
+
+
+def inspect_language_conditioning(
+    state_dict: Mapping[str, torch.Tensor],
+) -> LanguageCheckpointInfo:
+    """Validate versioned language metadata and return supported codes."""
+    embedding = state_dict.get(LANGUAGE_EMBEDDING_KEY)
+    metadata_keys = LANGUAGE_STATE_KEYS - {LANGUAGE_EMBEDDING_KEY}
+    present_metadata = metadata_keys.intersection(state_dict)
+    if embedding is None:
+        if present_metadata:
+            raise LegacyLanguageCheckpointError(
+                "Language metadata is present without a language embedding; "
+                "the checkpoint is internally inconsistent."
+            )
+        return LanguageCheckpointInfo(enabled=False)
+
+    missing = metadata_keys - set(state_dict)
+    if missing:
+        raise LegacyLanguageCheckpointError(
+            "This multilingual checkpoint predates versioned language metadata. "
+            f"Missing: {sorted(missing)}."
+        )
+    if not isinstance(embedding, torch.Tensor) or embedding.ndim != 2:
+        raise LegacyLanguageCheckpointError("Language embedding must be a rank-2 tensor.")
+
+    conditioning_version = _scalar_metadata(
+        state_dict,
+        "language_conditioning_version",
+        LegacyLanguageCheckpointError,
+    )
+    registry_version = _scalar_metadata(
+        state_dict,
+        "language_registry_version",
+        LegacyLanguageCheckpointError,
+    )
+    language_count = _scalar_metadata(
+        state_dict,
+        "language_count_metadata",
+        LegacyLanguageCheckpointError,
+    )
+    if conditioning_version != LANGUAGE_CONDITIONING_VERSION:
+        raise LegacyLanguageCheckpointError(
+            f"Unsupported language conditioning version: {conditioning_version}."
+        )
+    if registry_version != LANGUAGE_REGISTRY_VERSION:
+        raise LegacyLanguageCheckpointError(
+            f"Unsupported language registry version: {registry_version}."
+        )
+    if language_count != LANGUAGE_COUNT or embedding.shape[0] != LANGUAGE_COUNT + 1:
+        raise LegacyLanguageCheckpointError(
+            "Checkpoint language count does not match this library's stable registry."
+        )
+
+    text_embedding = state_dict.get("dit.text_encoder.text_embedding.weight")
+    if not isinstance(text_embedding, torch.Tensor) or text_embedding.ndim != 2:
+        raise LegacyLanguageCheckpointError(
+            "Language-conditioned checkpoints must include a rank-2 text embedding."
+        )
+    if embedding.shape[1] != text_embedding.shape[1]:
+        raise LegacyLanguageCheckpointError(
+            "Language and text embedding widths do not match in this checkpoint."
+        )
+
+    supported_ids = _language_id_metadata(
+        state_dict,
+        "supported_language_ids_metadata",
+        LegacyLanguageCheckpointError,
+    )
+    try:
+        supported_languages = tuple(language_from_id(value).code for value in supported_ids)
+    except ValueError as exc:
+        raise LegacyLanguageCheckpointError(str(exc)) from exc
+    return LanguageCheckpointInfo(
+        enabled=True,
+        supported_languages=supported_languages,
+    )
+
+
+def inspect_reference_language_capability(
+    state_dict: Mapping[str, torch.Tensor],
+) -> ReferenceLanguageCheckpointInfo:
+    """Validate explicit source-reference language coverage without inferring it."""
+    present = CROSS_LINGUAL_STATE_KEYS.intersection(state_dict)
+    if not present:
+        return ReferenceLanguageCheckpointInfo(enabled=False)
+    missing = CROSS_LINGUAL_STATE_KEYS - set(state_dict)
+    if missing:
+        raise LegacyCrossLingualCheckpointError(
+            f"Cross-lingual metadata is incomplete. Missing: {sorted(missing)}."
+        )
+    if "null_speaker_embed" not in state_dict:
+        raise LegacyCrossLingualCheckpointError(
+            "Reference-language metadata requires versioned speaker conditioning."
+        )
+    if LANGUAGE_EMBEDDING_KEY not in state_dict:
+        raise LegacyCrossLingualCheckpointError(
+            "Reference-language metadata requires versioned target-language conditioning."
+        )
+    infer_speaker_conditioning_from_state_dict(state_dict, False)
+    inspect_language_conditioning(state_dict)
+
+    capability_version = _scalar_metadata(
+        state_dict,
+        "cross_lingual_capability_version",
+        LegacyCrossLingualCheckpointError,
+    )
+    registry_version = _scalar_metadata(
+        state_dict,
+        "reference_language_registry_version",
+        LegacyCrossLingualCheckpointError,
+    )
+    if capability_version != CROSS_LINGUAL_CAPABILITY_VERSION:
+        raise LegacyCrossLingualCheckpointError(
+            f"Unsupported cross-lingual capability version: {capability_version}."
+        )
+    if registry_version != LANGUAGE_REGISTRY_VERSION:
+        raise LegacyCrossLingualCheckpointError(
+            f"Unsupported reference-language registry version: {registry_version}."
+        )
+    supported_ids = _language_id_metadata(
+        state_dict,
+        "supported_reference_language_ids_metadata",
+        LegacyCrossLingualCheckpointError,
+    )
+    try:
+        supported_languages = tuple(language_from_id(value).code for value in supported_ids)
+    except ValueError as exc:
+        raise LegacyCrossLingualCheckpointError(str(exc)) from exc
+    return ReferenceLanguageCheckpointInfo(
+        enabled=True,
+        supported_languages=supported_languages,
+    )
 
 
 def infer_speaker_conditioning_from_state_dict(
@@ -46,16 +258,52 @@ def infer_speaker_conditioning_from_state_dict(
                 "This speaker-conditioned checkpoint predates versioned speaker patching. "
                 "Its reference layout is ambiguous; migrate or retrain it before cloning."
             )
-        if int(conditioning_version.item()) != SPEAKER_CONDITIONING_VERSION:
+        null_speaker = state_dict["null_speaker_embed"]
+        if not isinstance(null_speaker, torch.Tensor) or null_speaker.ndim != 3:
+            raise LegacySpeakerCheckpointError("null_speaker_embed must be a rank-3 tensor.")
+        if null_speaker.shape[0] != 1:
             raise LegacySpeakerCheckpointError(
-                f"Unsupported speaker conditioning version: {int(conditioning_version.item())}."
+                "null_speaker_embed must contain one reusable reference."
             )
-        if int(patch_layout_version.item()) != SPEAKER_PATCH_LAYOUT_VERSION:
+        conditioning_version_value = _scalar_metadata(
+            state_dict,
+            "speaker_conditioning_version",
+            LegacySpeakerCheckpointError,
+        )
+        patch_layout_version_value = _scalar_metadata(
+            state_dict,
+            "speaker_patch_layout_version",
+            LegacySpeakerCheckpointError,
+        )
+        patch_size_value = _scalar_metadata(
+            state_dict,
+            "speaker_patch_size_metadata",
+            LegacySpeakerCheckpointError,
+        )
+        if conditioning_version_value != SPEAKER_CONDITIONING_VERSION:
             raise LegacySpeakerCheckpointError(
-                f"Unsupported speaker patch layout version: {int(patch_layout_version.item())}."
+                f"Unsupported speaker conditioning version: {conditioning_version_value}."
             )
-        if int(patch_size.item()) <= 0:
+        if patch_layout_version_value != SPEAKER_PATCH_LAYOUT_VERSION:
+            raise LegacySpeakerCheckpointError(
+                f"Unsupported speaker patch layout version: {patch_layout_version_value}."
+            )
+        if patch_size_value <= 0:
             raise LegacySpeakerCheckpointError("Speaker patch size metadata must be positive.")
+        if null_speaker.shape[-1] != patch_size_value:
+            raise LegacySpeakerCheckpointError(
+                "Speaker patch size metadata does not match null_speaker_embed."
+            )
+        speaker_projection = state_dict.get("dit.speaker_encoder.in_proj.weight")
+        if not isinstance(speaker_projection, torch.Tensor) or speaker_projection.ndim != 2:
+            raise LegacySpeakerCheckpointError(
+                "Speaker-conditioned checkpoints must include the speaker encoder projection."
+            )
+        expected_projection_width = null_speaker.shape[1] * patch_size_value
+        if speaker_projection.shape[1] != expected_projection_width:
+            raise LegacySpeakerCheckpointError(
+                "Speaker encoder projection width does not match the stored latent/patch layout."
+            )
         return True
 
     orphaned_metadata = SPEAKER_STATE_KEYS.intersection(state_dict)
@@ -165,6 +413,8 @@ def load_pretrained_checkpoint(
     *,
     strict: bool = True,
     initialize_speaker_conditioning: bool = False,
+    initialize_language_conditioning: bool = False,
+    initialize_cross_lingual_capability: bool = False,
 ) -> Any:
     """Load training weights with the same speaker-version checks as inference."""
     path = Path(checkpoint_path).expanduser()
@@ -180,6 +430,7 @@ def load_pretrained_checkpoint(
         )
         for key, value in state_dict.items()
     )
+    checkpoint_reference_languages = inspect_reference_language_capability(normalized_state)
 
     model_keys = set(model.state_dict())
     model_uses_speaker = "null_speaker_embed" in model_keys
@@ -206,12 +457,89 @@ def load_pretrained_checkpoint(
             (key, value) for key, value in normalized_state.items() if key not in SPEAKER_STATE_KEYS
         )
 
-    result = model.load_state_dict(normalized_state, strict=strict)
-    if initialize_speaker_conditioning:
-        missing = set(result.missing_keys)
-        if missing != SPEAKER_STATE_KEYS or result.unexpected_keys:
+    model_uses_language = LANGUAGE_EMBEDDING_KEY in model_keys
+    model_language = inspect_language_conditioning(model.state_dict())
+    checkpoint_language = inspect_language_conditioning(normalized_state)
+    if model_uses_language:
+        if initialize_language_conditioning:
+            if checkpoint_language.enabled:
+                raise ValueError(
+                    "The pretrained checkpoint is already language-conditioned; "
+                    "disable initialize_language_conditioning."
+                )
+            strict = False
+        elif not checkpoint_language.enabled:
             raise RuntimeError(
-                "The pretrained checkpoint is incompatible with speaker initialization. "
+                "The model enables language conditioning, but the pretrained checkpoint "
+                "does not contain versioned language state. Set "
+                "initialize_language_conditioning: true to add a new trainable language path."
+            )
+        elif model_language.supported_languages != checkpoint_language.supported_languages:
+            raise RuntimeError(
+                "The model and pretrained checkpoint declare different supported languages: "
+                f"{model_language.supported_languages!r} != "
+                f"{checkpoint_language.supported_languages!r}."
+            )
+    else:
+        normalized_state = OrderedDict(
+            (key, value)
+            for key, value in normalized_state.items()
+            if key not in LANGUAGE_STATE_KEYS
+        )
+
+    model_reference_languages = inspect_reference_language_capability(model.state_dict())
+    if model_reference_languages.enabled:
+        if initialize_cross_lingual_capability:
+            if checkpoint_reference_languages.enabled:
+                raise ValueError(
+                    "The pretrained checkpoint already declares reference-language coverage; "
+                    "disable initialize_cross_lingual_capability."
+                )
+            strict = False
+        elif not checkpoint_reference_languages.enabled:
+            raise RuntimeError(
+                "The model declares cross-lingual reference coverage, but the pretrained "
+                "checkpoint does not. Set initialize_cross_lingual_capability: true while "
+                "fine-tuning on validated cross-lingual rows."
+            )
+        elif (
+            model_reference_languages.supported_languages
+            != checkpoint_reference_languages.supported_languages
+        ):
+            raise RuntimeError(
+                "The model and pretrained checkpoint declare different reference languages: "
+                f"{model_reference_languages.supported_languages!r} != "
+                f"{checkpoint_reference_languages.supported_languages!r}."
+            )
+    elif checkpoint_reference_languages.enabled and model_uses_speaker and model_uses_language:
+        raise RuntimeError(
+            "Cross-lingual checkpoint metadata cannot be disabled while preserving speaker and "
+            "language conditioning."
+        )
+    else:
+        normalized_state = OrderedDict(
+            (key, value)
+            for key, value in normalized_state.items()
+            if key not in CROSS_LINGUAL_STATE_KEYS
+        )
+
+    result = model.load_state_dict(normalized_state, strict=strict)
+    if (
+        initialize_speaker_conditioning
+        or initialize_language_conditioning
+        or initialize_cross_lingual_capability
+    ):
+        missing = set(result.missing_keys)
+        expected_missing = set()
+        if initialize_speaker_conditioning:
+            expected_missing.update(SPEAKER_STATE_KEYS)
+        if initialize_language_conditioning:
+            expected_missing.update(LANGUAGE_STATE_KEYS)
+        if initialize_cross_lingual_capability:
+            expected_missing.update(CROSS_LINGUAL_STATE_KEYS)
+        if missing != expected_missing or result.unexpected_keys:
+            raise RuntimeError(
+                "The pretrained checkpoint is incompatible with conditioning initialization. "
                 f"Missing: {sorted(missing)}; "
                 f"unexpected: {sorted(result.unexpected_keys)}"
             )
@@ -282,6 +610,21 @@ class FlowCheckpoint:
             raise LegacySpeakerCheckpointError("Speaker patch size metadata must be positive.")
         return patch_size
 
+    def language_capability(self) -> LanguageCheckpointInfo:
+        """Return validated language support stored with the architecture weights."""
+        return inspect_language_conditioning(self.architecture_state_dict)
+
+    def reference_language_capability(self) -> ReferenceLanguageCheckpointInfo:
+        """Return validated reference-audio language coverage from architecture weights."""
+        return inspect_reference_language_capability(self.architecture_state_dict)
+
+    def infer_language_conditioning(self, fallback: bool = False) -> bool:
+        capability = self.language_capability()
+        return capability.enabled if capability.enabled else fallback
+
+    def infer_supported_languages(self) -> tuple[str, ...]:
+        return self.language_capability().supported_languages
+
     def load_into(self, model: torch.nn.Module) -> None:
         """Strictly load a base checkpoint, then overlay partial EMA weights if used."""
         model_keys = set(model.state_dict())
@@ -289,7 +632,9 @@ class FlowCheckpoint:
         def compatible_state_dict(
             state_dict: Mapping[str, torch.Tensor],
         ) -> Mapping[str, torch.Tensor]:
-            ignored = SPEAKER_STATE_KEYS - model_keys
+            ignored = (
+                SPEAKER_STATE_KEYS | LANGUAGE_STATE_KEYS | CROSS_LINGUAL_STATE_KEYS
+            ) - model_keys
             if not ignored:
                 return state_dict
             return {key: value for key, value in state_dict.items() if key not in ignored}
@@ -311,7 +656,14 @@ class FlowCheckpoint:
 __all__ = [
     "DEFAULT_DACVAE_HF_ID",
     "FlowCheckpoint",
+    "CROSS_LINGUAL_STATE_KEYS",
+    "LANGUAGE_EMBEDDING_KEY",
+    "LANGUAGE_STATE_KEYS",
     "LegacySpeakerCheckpointError",
+    "LegacyLanguageCheckpointError",
+    "LegacyCrossLingualCheckpointError",
+    "LanguageCheckpointInfo",
+    "ReferenceLanguageCheckpointInfo",
     "MAIN_MODEL_BASE_FILENAME",
     "MAIN_MODEL_EMA_FILENAME",
     "MAIN_MODEL_FILENAME",
@@ -319,6 +671,8 @@ __all__ = [
     "MAIN_MODEL_REVISION",
     "SPEAKER_STATE_KEYS",
     "infer_speaker_conditioning_from_state_dict",
+    "inspect_language_conditioning",
+    "inspect_reference_language_capability",
     "load_pretrained_checkpoint",
     "resolve_flow_checkpoint",
 ]

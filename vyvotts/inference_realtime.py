@@ -43,6 +43,14 @@ class RealtimeTTSInference(FlowMatchingTTSInference):
         cache_mode: str | None = None,
         prefer_ema: bool = True,
         max_reference_seconds: float = 30.0,
+        use_language_conditioning: bool | None = None,
+        supported_languages: tuple[str, ...] | list[str] | None = None,
+        text_model_size: int = 768,
+        text_num_heads: int = 12,
+        text_intermediate_size: int = 3072,
+        timestep_embed_size: int = 256,
+        adaln_rank: int = 128,
+        norm_eps: float = 1e-6,
     ):
         super().__init__(
             flow_model_path=flow_model_path,
@@ -64,6 +72,14 @@ class RealtimeTTSInference(FlowMatchingTTSInference):
             use_speaker_conditioning=use_speaker_conditioning,
             prefer_ema=prefer_ema,
             max_reference_seconds=max_reference_seconds,
+            use_language_conditioning=use_language_conditioning,
+            supported_languages=supported_languages,
+            text_model_size=text_model_size,
+            text_num_heads=text_num_heads,
+            text_intermediate_size=text_intermediate_size,
+            timestep_embed_size=timestep_embed_size,
+            adaln_rank=adaln_rank,
+            norm_eps=norm_eps,
         )
         self.compile_model = False
         self.compile_mode = compile_mode
@@ -199,6 +215,8 @@ class RealtimeTTSInference(FlowMatchingTTSInference):
         reference_audio: AudioReference | None = None,
         reference_sample_rate: int | None = None,
         speaker_latent: torch.Tensor | None = None,
+        language: str | None = None,
+        reference_language: str | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, dict[str, float]]:
         """Synthesize with a meaningful low-step profile and optional timings."""
         profile_config = config or self.generation_profile("fast")
@@ -234,7 +252,13 @@ class RealtimeTTSInference(FlowMatchingTTSInference):
         timings: dict[str, float] = {}
 
         conditioning_started_at = time.perf_counter()
-        conditioning_ids = self._prepare_conditioning(text)
+        language_pair = self._resolve_language_pair(
+            language,
+            reference_language,
+            has_reference=reference_audio is not None or speaker_latent is not None,
+        )
+        conditioning_ids = self._prepare_conditioning(text, language_pair.target)
+        language_ids = self._language_ids(language_pair)
         resolved_speaker = self._resolve_speaker_latent(
             reference_audio=reference_audio,
             reference_sample_rate=reference_sample_rate,
@@ -343,6 +367,7 @@ class RealtimeTTSInference(FlowMatchingTTSInference):
                 target_latent_std=selected.target_latent_std,
                 conditioning_mask=None,
                 speaker_latent=resolved_speaker,
+                language_ids=language_ids,
                 fuse_cfg_branches=self.compile_model or effective_cache_mode == "cache_dit",
                 show_progress=False,
                 device=self.device,

@@ -6,6 +6,8 @@ import torch
 
 from vyvotts.training_utils import (
     freeze_layers,
+    resolve_language_training_options,
+    resolve_reference_language_training_options,
     resolve_speaker_training_options,
     validate_tts_dataset,
 )
@@ -106,6 +108,125 @@ class FreezeLayersTest(unittest.TestCase):
 
         with self.assertRaisesRegex(ValueError, "invalid speaker_latents"):
             validate_tts_dataset(rows, latent_size=2, use_speaker_conditioning=True)
+
+    def test_language_training_options_normalize_one_or_many_codes(self):
+        self.assertEqual(
+            resolve_language_training_options(
+                {
+                    "use_language_conditioning": True,
+                    "supported_languages": "Turkish",
+                }
+            ),
+            (True, False, ("tr",)),
+        )
+        self.assertEqual(
+            resolve_language_training_options(
+                {
+                    "use_language_conditioning": True,
+                    "supported_languages": ["en-US", "Spanish", "en"],
+                }
+            ),
+            (True, False, ("en", "es")),
+        )
+
+    def test_language_initialization_requires_a_checkpoint(self):
+        with self.assertRaisesRegex(ValueError, "pretrained_checkpoint"):
+            resolve_language_training_options(
+                {
+                    "use_language_conditioning": True,
+                    "initialize_language_conditioning": True,
+                }
+            )
+
+        with self.assertRaisesRegex(ValueError, "beyond English"):
+            resolve_language_training_options({"supported_languages": ["en", "es"]})
+
+    def test_language_training_validates_target_and_reference_independently(self):
+        rows = [
+            {
+                "latents": torch.zeros(2, 3),
+                "conditioning_ids": [1],
+                "language": "es",
+                "speaker_latents": torch.zeros(2, 4),
+                "speaker_language": "en",
+            }
+        ]
+
+        validate_tts_dataset(
+            rows,
+            latent_size=2,
+            use_speaker_conditioning=True,
+            use_language_conditioning=True,
+            supported_languages=("en", "es"),
+            supported_reference_languages=("en",),
+        )
+        with self.assertRaisesRegex(ValueError, "unsupported language"):
+            validate_tts_dataset(
+                rows,
+                latent_size=2,
+                use_speaker_conditioning=True,
+                use_language_conditioning=True,
+                supported_languages=("en",),
+                supported_reference_languages=("en",),
+            )
+
+    def test_reference_language_options_require_explicit_conditioning(self):
+        with self.assertRaisesRegex(ValueError, "both speaker and language"):
+            resolve_reference_language_training_options(
+                {"supported_reference_languages": ["en"]},
+                use_speaker_conditioning=True,
+                use_language_conditioning=False,
+            )
+
+        self.assertEqual(
+            resolve_reference_language_training_options(
+                {"supported_reference_languages": ["English", "Japanese"]},
+                use_speaker_conditioning=True,
+                use_language_conditioning=True,
+            ),
+            (("en", "ja"), False),
+        )
+
+    def test_strict_language_coverage_prevents_checkpoint_overclaiming(self):
+        rows = [
+            {
+                "latents": torch.zeros(2, 3),
+                "conditioning_ids": [1],
+                "language": "es",
+            }
+        ]
+
+        with self.assertRaisesRegex(ValueError, "target-language coverage"):
+            validate_tts_dataset(
+                rows,
+                latent_size=2,
+                use_speaker_conditioning=False,
+                use_language_conditioning=True,
+                supported_languages=("en", "es"),
+                require_language_coverage=True,
+            )
+
+    def test_strict_reference_coverage_prevents_checkpoint_overclaiming(self):
+        rows = [
+            {
+                "latents": torch.zeros(2, 3),
+                "conditioning_ids": [1],
+                "language": "es",
+                "speaker_latents": torch.zeros(2, 4),
+                "speaker_language": "en",
+            }
+        ]
+
+        with self.assertRaisesRegex(ValueError, "reference-language coverage"):
+            validate_tts_dataset(
+                rows,
+                latent_size=2,
+                use_speaker_conditioning=True,
+                use_language_conditioning=True,
+                supported_languages=("es",),
+                supported_reference_languages=("en", "ja"),
+                require_language_coverage=True,
+            )
 
 
 if __name__ == "__main__":

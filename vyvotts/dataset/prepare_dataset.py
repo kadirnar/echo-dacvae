@@ -12,9 +12,10 @@ from tqdm import tqdm
 from vyvotts.dacvae import load_dacvae
 from vyvotts.dataset.speaker_references import (
     build_speaker_index,
-    collect_reference_audio,
+    collect_reference_audio_with_language,
     select_reference_indices,
 )
+from vyvotts.languages import DEFAULT_LANGUAGE, normalize_language
 from vyvotts.tokenization import encode_tts_text
 
 _DATASETS_IMPORT_ERROR: ImportError | None = None
@@ -52,6 +53,7 @@ class DatasetPreparer:
         max_duration: float = 30.0,  # Max audio duration in seconds
         min_duration: float = 0.5,  # Min audio duration in seconds
         max_reference_duration: float = 30.0,
+        language: str = DEFAULT_LANGUAGE,
     ):
         self.device = torch.device(device if torch.cuda.is_available() else "cpu")
         self.max_duration = max_duration
@@ -59,6 +61,7 @@ class DatasetPreparer:
         if max_reference_duration <= 0:
             raise ValueError("max_reference_duration must be positive")
         self.max_reference_duration = max_reference_duration
+        self.language = normalize_language(language)
 
         self.dacvae = load_dacvae(
             dacvae_model,
@@ -166,7 +169,7 @@ class DatasetPreparer:
             print(f"Error encoding audio array: {e}")
             return None
 
-    def tokenize_text(self, text: str) -> list[int]:
+    def tokenize_text(self, text: str, language: str | None = None) -> list[int]:
         """
         Tokenize text with special tokens for TTS.
 
@@ -176,7 +179,11 @@ class DatasetPreparer:
         Returns:
             List of token IDs
         """
-        return encode_tts_text(text.strip(), self.tokenizer)
+        return encode_tts_text(
+            text.strip(),
+            self.tokenizer,
+            language=language or self.language,
+        )
 
     @torch.no_grad()
     def encode_speaker_audio(
@@ -219,6 +226,8 @@ class DatasetPreparer:
         sample_rate: int | None = None,
         text: str = "",
         speaker_references: list[tuple[np.ndarray, int]] | None = None,
+        language: str | None = None,
+        speaker_language: str | None = None,
     ) -> dict[str, Any] | None:
         """
         Process a single sample.
@@ -232,6 +241,9 @@ class DatasetPreparer:
         Returns:
             Dictionary with 'latents' and 'conditioning_ids' or None
         """
+        target_language = normalize_language(language or self.language)
+        reference_language = normalize_language(speaker_language or target_language)
+
         # Encode audio
         if audio_path is not None:
             latents = self.encode_audio(audio_path)
@@ -244,17 +256,19 @@ class DatasetPreparer:
             return None
 
         # Tokenize text
-        conditioning_ids = self.tokenize_text(text)
+        conditioning_ids = self.tokenize_text(text, target_language)
 
         result = {
             "latents": latents,
             "conditioning_ids": conditioning_ids,
+            "language": target_language,
         }
         if speaker_references is not None:
             speaker_latents = self.encode_speaker_audio(speaker_references)
             if speaker_latents is None:
                 return None
             result["speaker_latents"] = speaker_latents
+            result["speaker_language"] = reference_language
         return result
 
 
@@ -272,6 +286,8 @@ def prepare_from_hf_dataset(
     max_reference_seconds: float = 30.0,
     max_reference_utterances: int = 3,
     reference_seed: int = 1234,
+    language: str = DEFAULT_LANGUAGE,
+    language_column: str | None = None,
 ):
     """
     Prepare dataset from HuggingFace.
@@ -294,6 +310,7 @@ def prepare_from_hf_dataset(
         dacvae_backend=dacvae_backend,
         device=device,
         max_reference_duration=max_reference_seconds,
+        language=language,
     )
 
     speaker_index = (
@@ -317,7 +334,11 @@ def prepare_from_hf_dataset(
 
         audio_data = sample[audio_column]
         text = sample[text_column]
+        target_language = normalize_language(
+            sample.get(language_column, language) if language_column else language
+        )
         speaker_references = None
+        speaker_language = None
         if speaker_index is not None:
             reference_indices = select_reference_indices(
                 speaker_index,
@@ -326,10 +347,12 @@ def prepare_from_hf_dataset(
                 maximum_utterances=max_reference_utterances,
                 seed=reference_seed,
             )
-            speaker_references = collect_reference_audio(
+            speaker_references, speaker_language = collect_reference_audio_with_language(
                 ds,
                 reference_indices,
                 audio_column=audio_column,
+                language_column=language_column,
+                fallback_language=target_language,
             )
             if not speaker_references:
                 continue
@@ -339,6 +362,8 @@ def prepare_from_hf_dataset(
             sample_rate=audio_data["sampling_rate"],
             text=text,
             speaker_references=speaker_references,
+            language=target_language,
+            speaker_language=speaker_language,
         )
 
         if result is not None:
@@ -358,6 +383,7 @@ def prepare_from_local_folder(
     device: str = "cuda",
     dacvae_model: str = "facebook/dacvae-watermarked",
     dacvae_backend: str = "bundled",
+    language: str = DEFAULT_LANGUAGE,
 ):
     """
     Prepare dataset from local folder.
@@ -408,6 +434,7 @@ def prepare_from_local_folder(
         dacvae_model=dacvae_model,
         dacvae_backend=dacvae_backend,
         device=device,
+        language=language,
     )
 
     processed_samples = []
@@ -427,7 +454,11 @@ def prepare_from_local_folder(
                 print(f"Audio not found: {filename}")
                 continue
 
-        result = preparer.process_sample(audio_path=str(audio_path), text=text)
+        result = preparer.process_sample(
+            audio_path=str(audio_path),
+            text=text,
+            language=language,
+        )
         if result is not None:
             processed_samples.append(result)
 
@@ -444,6 +475,7 @@ def prepare_from_csv(
     device: str = "cuda",
     dacvae_model: str = "facebook/dacvae-watermarked",
     dacvae_backend: str = "bundled",
+    language: str = DEFAULT_LANGUAGE,
 ):
     """
     Prepare dataset from CSV file.
@@ -478,6 +510,7 @@ def prepare_from_csv(
         dacvae_model=dacvae_model,
         dacvae_backend=dacvae_backend,
         device=device,
+        language=language,
     )
 
     processed_samples = []
@@ -489,6 +522,7 @@ def prepare_from_csv(
         result = preparer.process_sample(
             audio_path=audio_path,
             text=sample["text"],
+            language=language,
         )
         if result is not None:
             processed_samples.append(result)
@@ -508,8 +542,20 @@ def save_dataset(samples: list[dict[str, Any]], output_dir: str):
     if any(optional_speaker) and not all(optional_speaker):
         raise ValueError("speaker_latents must be present in every prepared sample or none.")
     fields = ["latents", "conditioning_ids"]
+    optional_language = ["language" in sample for sample in samples]
+    if any(optional_language) and not all(optional_language):
+        raise ValueError("language must be present in every prepared sample or none.")
+    if all(optional_language):
+        fields.append("language")
     if all(optional_speaker):
         fields.append("speaker_latents")
+        optional_speaker_language = ["speaker_language" in sample for sample in samples]
+        if any(optional_speaker_language) and not all(optional_speaker_language):
+            raise ValueError(
+                "speaker_language must be present with every speaker reference or none."
+            )
+        if all(optional_speaker_language):
+            fields.append("speaker_language")
     dataset_dict = {field: [sample[field] for sample in samples] for field in fields}
 
     ds = Dataset.from_dict(dataset_dict)
