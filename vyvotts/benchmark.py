@@ -30,6 +30,7 @@ from vyvotts.configuration import (
 from vyvotts.dacvae import DACVAE_BACKENDS
 from vyvotts.inference_realtime import RealtimeTTSInference
 from vyvotts.languages import DEFAULT_LANGUAGE, LanguagePair
+from vyvotts.serving import StageTiming, non_claim_evidence, summarize_stage_timings
 
 
 def _hub_revision(repo_id: str) -> str | None:
@@ -212,7 +213,13 @@ def run_benchmark(
             reference_audio=reference_audio,
             reference_sample_rate=reference_sample_rate,
         )
-        warmups.append({"run": index + 1, **timings})
+        warmups.append(
+            {
+                "run": index + 1,
+                **timings,
+                "stages": StageTiming.from_complete_waveform_timings(timings).to_dict(),
+            }
+        )
 
     measurements = []
     for index in range(runs):
@@ -226,7 +233,13 @@ def run_benchmark(
             reference_audio=reference_audio,
             reference_sample_rate=reference_sample_rate,
         )
-        measurements.append({"run": index + 1, **timings})
+        measurements.append(
+            {
+                "run": index + 1,
+                **timings,
+                "stages": StageTiming.from_complete_waveform_timings(timings).to_dict(),
+            }
+        )
 
     assert audio is not None
     timing_names = (
@@ -239,6 +252,9 @@ def run_benchmark(
         "total",
     )
     summary = {name: summarize([float(run[name]) for run in measurements]) for name in timing_names}
+    summary["stages"] = summarize_stage_timings(
+        StageTiming.from_complete_waveform_timings(run) for run in measurements
+    )
     for name in (
         "cached_steps",
         "total_steps",
@@ -303,6 +319,11 @@ def run_benchmark(
     result = {
         "schema_version": 4,
         "created_at": datetime.now(timezone.utc).isoformat(),
+        "evidence": non_claim_evidence(
+            result_kind="complete_waveform_benchmark",
+            synthetic=False,
+            hardware_measured=True,
+        ),
         "definitions": {
             "ttft": (
                 "Elapsed time from synthesize_fast entry through the first completed "
@@ -313,6 +334,12 @@ def run_benchmark(
                 "non-streaming waveform is available on CPU."
             ),
             "streaming": False,
+            "stage_timing": (
+                "Queue is zero for this direct local call; generation maps to ode_sampling, "
+                "decode to decoding, transfer to output_transfer, and packetization is zero "
+                "because no independently playable packet is produced. Legacy timing fields "
+                "remain unchanged."
+            ),
         },
         "model": {
             "hf_id": resolved_model_hf_id,

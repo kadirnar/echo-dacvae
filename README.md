@@ -431,6 +431,33 @@ sub-100 ms target must be demonstrated for a named GPU, checkpoint, text and
 duration distribution, language pair, precision, warmups, and batch-delay
 policy; it is not established by the current RTX single-request tables.
 
+The dependency-free `vyvotts.serving` package now defines the measurement and
+scheduling boundary for that future integration. It provides immutable request
+metadata, exact shape keys, admission and deadline state, deterministic
+first-block/continuation scheduling, stage timing, and a clock-injected
+synthetic load suite:
+
+```python
+from vyvotts.serving import run_synthetic_load_suite, write_json_result
+
+report = run_synthetic_load_suite(
+    target_language="tr",
+    reference_language="es",
+)
+write_json_result(report, "synthetic-serving-report.json")
+```
+
+The suite covers synchronized bursts and steady streams at 1, 8, 16, 32, and
+50 clients without sleeping, loading a checkpoint, using a network, or using a
+GPU. Every output is marked `synthetic=true`, `model_streaming=false`, and
+`named_gpu_streaming_evidence=false`. It tests scheduler and serialization
+semantics only; its made-up service times are not throughput or TTFA evidence.
+Existing benchmark JSON keeps its legacy timing names and values, adds a stage
+view, and is explicitly marked as a complete-waveform, non-streaming result.
+
+See [`docs/serving.md`](docs/serving.md) for the exact key, priority, timing,
+and report contracts.
+
 The primary-source research, compatible optimization matrix, proposed blockwise/causal
 architecture, scheduler design, and reproducible 50-client release gate are documented in
 [`docs/inference_optimization.md`](docs/inference_optimization.md).
