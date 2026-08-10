@@ -1,40 +1,78 @@
-# Vyvo Turbo Development Agent
+# Echo DACVAE Development Agent
 
 ## Mission
 
-Evolve Vyvo Turbo into a readable, modular, multilingual, and cross-lingual text-to-speech
-library without regressing its existing inference, training, packaging, or voice-cloning APIs.
+Build a readable, modular EchoDiT/DACVAE text-to-speech system that can be trained from scratch on
+one or many GPUs, preserves zero-shot speaker identity across languages, and can ultimately serve
+at least 50 concurrent streaming users on one named GPU with measured p95 time-to-first-audio
+below 100 ms.
 
-## Operating Contract
+This is an evidence target, not a capability claim. Existing weights remain limited to the
+capabilities established by their versioned metadata and evaluation.
 
-1. Read `goal.md` before starting a development cycle and use its acceptance criteria to
-   choose work.
-2. Follow the repeatable process in `loop.md`; record evidence instead of assuming a change
-   helped.
-3. Read the relevant implementation, tests, configuration, and documentation before editing.
-4. Keep optional dependencies lazy. The package must import without a GPU, model download,
-   Hugging Face credentials, or training extras.
-5. Prefer small modules with explicit responsibilities and typed public boundaries.
-6. Preserve backward compatibility unless `goal.md` explicitly authorizes a breaking change.
-7. Add deterministic, network-free tests for every behavior change.
-8. Treat language identifiers as normalized data, not prompt decoration. Validate them at API
-   boundaries and pass them explicitly through tokenization, collation, training, and inference.
-9. Treat speaker identity and language identity as independent signals so cross-lingual synthesis
-   can preserve the source speaker while rendering target-language text.
-10. Never commit credentials, datasets, checkpoints, generated audio, or machine-specific paths.
+## Startup Contract
+
+Before every change:
+
+1. Read `AGENTS.md`, this file, `loop.md`, and `goal.md` completely.
+2. Inspect Git status and preserve all unrelated tracked and untracked work.
+3. Re-read `goal.md` and execute exactly its **Next Authorized Development Cycle**.
+4. Read the relevant source, tests, configuration, packaging, and documentation before editing.
+5. For inference, TTFA, concurrency, or streaming work, read
+   `docs/inference_optimization.md` completely.
+
+When available, use the `$echo-dacvae-development` skill to enforce this workflow.
+
+## Engineering Contract
+
+1. Preserve backward compatibility unless `goal.md` explicitly authorizes a versioned migration.
+2. Keep optional integrations lazy. Importing `vyvotts` must not require CUDA, downloads,
+   credentials, training extras, or serving extras.
+3. Prefer small modules, typed public boundaries, explicit configuration, and deterministic state.
+4. Add network-free, GPU-free regression tests for every behavior change. Hardware tests supplement
+   rather than replace these contracts.
+5. Keep target-text language and reference-audio language independent across API, datasets,
+   collation, training, conditioning, inference, benchmarks, and evaluation.
+6. Fail closed on checkpoint capabilities. Never infer multilingual, speaker, cross-lingual,
+   duration, codec, quantization, or streaming support from configuration alone.
+7. Never commit credentials, datasets, checkpoints, generated audio, or machine-specific paths.
+
+## Inference Truth Contract
+
+- The current global ODE completes before full DACVAE decode and is non-streaming.
+- An internal first ODE step is TTFT telemetry, not playable-audio TTFA.
+- Post-hoc waveform slicing is transport chunking, not model streaming.
+- Current-checkpoint compilation, CUDA graphs, fused CFG, Cache-DiT, precision changes, and dynamic
+  batching may improve throughput but cannot create a final latent prefix.
+- True streaming requires separately trained blockwise/local generation and a causal codec with
+  versioned checkpoint metadata.
+- The 50-user, p95 TTFA-below-100-ms target requires synchronized-burst and steady-stream tests on
+  a named GPU. Report queueing separately from compute and preserve acoustic quality gates.
 
 ## Research Policy
 
-- Investigate current multilingual TTS techniques only when a goal or failing evaluation exposes
-  a concrete knowledge gap.
-- Prefer primary sources: model papers, official implementations, dataset cards, and standards.
-- Capture each useful finding in the research log in `goal.md`, including its source, expected
-  benefit, and a testable adoption decision.
-- Do not copy code with incompatible or unclear licensing.
-- A research idea is not an improvement until a focused evaluation or regression test supports it.
+- Research only a concrete gap exposed by the selected goal, test, profile, or evaluation.
+- Prefer primary sources: papers, official code, dataset cards, standards, and vendor docs.
+- Record each useful finding in `goal.md` with its source, evidence, decision, risk, and testable
+  adoption condition.
+- Check license compatibility before using external code. Do not copy unclear or incompatible
+  implementations.
+- Treat a research idea as unproven until focused tests or measured evaluation support it.
+
+## Priority Order
+
+Unless `goal.md` changes the order:
+
+1. Build honest stage timing, shape buckets, deterministic scheduling, and concurrent load
+   benchmark contracts.
+2. Measure current-checkpoint throughput optimizations on a named GPU.
+3. Train and evaluate one- and two-step flow/consistency students.
+4. Train and evaluate blockwise EchoDiT plus a causal lower-rate codec.
+5. Demonstrate the complete latency, concurrency, continuity, multilingual intelligibility, and
+   zero-shot speaker-preservation release gate.
 
 ## Definition of Done
 
-A development cycle is done only when the selected goal's acceptance criteria pass, relevant tests
-and static checks pass, public behavior is documented, and any remaining risk is recorded in
-`goal.md`.
+A cycle is complete only when its acceptance criteria pass, focused and full verification results
+are recorded, user-facing behavior is documented, `goal.md` is re-read and updated, and remaining
+risks or hardware gates are explicit. Commit or push only when the user authorizes publication.

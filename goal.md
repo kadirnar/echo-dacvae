@@ -199,24 +199,85 @@ Remaining execution criteria:
 - Demonstrate the SLA and acoustic gates. The research decision does not establish any latency,
   concurrency, multilingual, speaker, or cross-lingual capability for existing weights.
 
+## G10 — Agent-Ready Development Workflow (completed for local orchestration)
+
+Evidence:
+
+- `AGENTS.md`, `agent.md`, and `loop.md` direct every new agent to read the complete operating
+  contract, preserve unrelated work, execute one authorized cycle, verify in layers, re-read this
+  file, and publish only with explicit user authorization.
+- The locally installed `$echo-dacvae-development` skill triggers for EchoDiT, DACVAE,
+  multilingual/cross-lingual, training, checkpoint, TTFA, serving, benchmark, and evaluation work.
+  It preserves capability truth and directs the agent back to repository-owned goals rather than
+  duplicating changing implementation details.
+- The next coding cycle below is deliberately narrow, deterministic, and GPU-free. It prepares an
+  honest serving measurement boundary without claiming that the current checkpoint streams or
+  meets the hardware SLA.
+
+This status describes local agent orchestration. It does not add model, serving, training, or
+checkpoint capability, and the personal skill is not part of the Python package.
+
+## Next Authorized Development Cycle — G6.1 Measurement and Scheduling Foundation
+
+Objective:
+
+- Implement deterministic serving measurement and scheduling contracts that can later drive
+  step-synchronous GPU batching and a 50-client load benchmark. Do not implement or claim true
+  model streaming in this cycle.
+
+Required implementation:
+
+1. Add an optional-dependency-free `vyvotts/serving/` boundary for request metadata, shape-bucket
+   compatibility, admission/deadline state, deterministic first-block versus continuation
+   scheduling, and aggregate load statistics.
+2. Define stage timing for queue, conditioning, generation, decode, transfer, packetization, and
+   end-to-end TTFA. Preserve the existing non-streaming benchmark fields and semantics.
+3. Define a stable bucket key containing checkpoint identity, generation profile, precision, text
+   and reference buckets, latent/block bucket, solver/step state, and CFG layout. Batch only exact
+   compatible keys and make tie-breaking deterministic.
+4. Add a synthetic, clock-injected load harness for synchronized bursts and steady streams at 1,
+   8, 16, 32, and 50 clients. Export counts, failures/rejections, queue and TTFA p50/p95/p99,
+   batch-size distribution, and workload/provenance metadata as JSON-compatible data.
+5. Mark synthetic results and current complete-waveform results explicitly so neither can be
+   presented as named-GPU streaming evidence.
+6. Add deterministic `unittest` coverage for bucket isolation, batch limits, bounded queue delay,
+   expired deadlines, first-block priority, fair continuation progress, percentile calculation,
+   serialization, and compatibility with existing benchmark APIs. Update public documentation.
+
+Acceptance criteria:
+
+- Default tests use no network, checkpoint download, GPU, wall-clock sleeps, or optional serving
+  framework.
+- Existing public inference and benchmark calls remain compatible.
+- Target and reference language metadata remain independent in every request/result record.
+- Legacy and current checkpoints gain no streaming or multilingual capability flags.
+- Focused tests, editable installation, all unit tests, Ruff lint, Ruff format, and package builds
+  pass; exact results and changed files are recorded in this file.
+
+Out of scope and stop conditions:
+
+- Do not add Triton, TensorRT, an HTTP server, real CUDA graph capture, actual multi-request ODE
+  execution, blockwise EchoDiT, a causal codec, distillation training, or GPU performance claims.
+- Stop for human direction if the contract requires changing current benchmark semantics or a
+  public API, or if a new runtime/serving dependency is needed.
+
 ## Current Cycle
 
-- Cycle 8 hypothesis: a primary-source comparison and a strict measurement contract can identify
-  which inference changes preserve the current checkpoint and which require a separately trained
-  streaming architecture, without making an unverified 50-user/100-ms claim.
-- Baseline: focused benchmark, configuration, realtime-timing, and Cache-DiT tests pass (23 tests,
-  two expected optional Cache-DiT skips). Code inspection confirms full global ODE integration and
-  full DACVAE decode finish before playable audio; the existing TTFT event is only the first
-  completed ODE step. There is no concurrent serving scheduler or load benchmark.
-- Result: `docs/inference_optimization.md` records the compatible optimization matrix, rejects
-  parallel-in-time sampling as the first single-GPU concurrency strategy, specifies a distilled
-  blockwise/causal training architecture, and defines synchronized-burst, steady-stream, quality,
-  and provenance gates. Documentation changes no model behavior or checkpoint capabilities.
-  Editable `.[dev]` installation succeeds, all 160 tests pass with the two expected optional
-  Cache-DiT skips, Ruff lint and format checks are clean, and source/wheel builds succeed.
-- Stop condition: the bounded research and architecture decision is complete. Implementation and
-  performance claims require named GPU access, a serving dependency decision, newly trained
-  checkpoints/codecs, and acoustic evaluation; those are separate development cycles.
+- Cycle 9 hypothesis: one repository-owned next-cycle contract plus one discoverable local skill
+  will let a fresh agent begin safe implementation immediately without confusing throughput work
+  with true streaming capability.
+- Baseline: the research roadmap defines four phases, but the remaining G9 execution criteria are
+  too broad for one autonomous cycle and no Echo-specific skill is installed. `agent.md` and
+  `loop.md` do not name the next concrete implementation boundary.
+- Result: startup, evidence, compatibility, verification, publication, and stop contracts are
+  aligned across `AGENTS.md`, `agent.md`, `loop.md`, this file, and the locally installed
+  `$echo-dacvae-development` skill. G6.1 above is the only authorized next coding cycle and keeps
+  real streaming architecture and GPU claims out of scope. The skill validator passes; six focused
+  packaging tests and all 160 tests pass with the two expected optional Cache-DiT skips; editable
+  `.[dev]` installation, Ruff lint, Ruff format, and source/wheel builds succeed.
+- Stop condition: orchestration setup is complete when the skill validates and repository checks
+  pass. The next chat should invoke the skill and implement G6.1 rather than reopening the broad
+  architecture decision.
 
 ## Research Log
 
@@ -274,6 +335,8 @@ Remaining execution criteria:
 | 2026-08-10 | Prioritize step-synchronous request batching over parallel-in-time diffusion on one GPU | Fifty concurrent requests provide parallel work without multiplying denoising evaluations; queue delay and memory remain explicit SLA costs | Profiling shows idle GPU capacity and a ParaDiGMS ablation wins end-to-end p95 |
 | 2026-08-10 | Train one/two-step blocks with a causal lower-rate codec for true TTFA | Published low-latency systems change generator causality and codec/tokenizer behavior; current 86-Hz global DACVAE latents cannot be made causal by serving configuration | A different measured architecture passes all latency and acoustic gates |
 | 2026-08-10 | Treat reduced-precision engines as versioned, quality-gated deployment artifacts | Hardware formats, engine profiles, and calibration affect compatibility; speech errors and speaker drift cannot be inferred from image-model quality scores | A validated engine/checkpoint contract and acoustic baseline exist |
+| 2026-08-10 | Keep `goal.md` authoritative and the local skill procedural | Repository goals change with evidence and are version-controlled; a thin skill can reliably discover and execute them without duplicating stale technical state | The workflow moves to a different orchestration system |
+| 2026-08-10 | Implement deterministic serving contracts before GPU integration | Bucket, deadline, timing, serialization, and load-statistics semantics can be tested without a serving framework or fabricated hardware result | G6.1 passes and a named-GPU integration cycle is authorized |
 
 ## Risks and Open Questions
 
@@ -315,3 +378,6 @@ Remaining execution criteria:
 - True supervised cross-lingual pairs require speakers recorded in multiple languages. Synthetic
   prompt pairs may expand coverage but can copy teacher artifacts or create consent and data-lineage
   risks, so they remain a separate gated experiment.
+- `$echo-dacvae-development` is installed in the local Codex skill directory and is not packaged
+  with the repository. A different machine must install or recreate the skill; repository-owned
+  `AGENTS.md`, `agent.md`, `loop.md`, and `goal.md` remain the portable source of truth.
