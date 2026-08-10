@@ -1,5 +1,6 @@
-# EchoDiT Fine-tuning Configuration
-# Fine-tune pretrained model on custom dataset
+# EchoDiT Population-Level Continuation Configuration
+# Continue a pretrained model on a multi-speaker dataset. This is not a recipe
+# for teaching or adapting to one requested voice; see docs/post_pretraining.md.
 
 # ============================================================================
 # Pretrained Model
@@ -100,6 +101,8 @@ lr_min_ratio: 0.1              # Final LR = 10% of initial
 # ============================================================================
 
 TTS_dataset_local: "./finetune_data"          # Path to prepared dataset (latents + conditioning_ids)
+# For zero-shot cloning, keep training/validation/test speakers disjoint and
+# prepare same-speaker, different-utterance references (prefer cross-session).
 
 # ============================================================================
 # Special Tokens (must match pretrained model)

@@ -38,6 +38,10 @@ _LAZY_EXPORTS = {
         "vyvotts.dataset.finetune_prepare",
         "prepare_finetune_dataset",
     ),
+    "validate_zero_shot_splits": (
+        "vyvotts.dataset.speaker_references",
+        "validate_zero_shot_splits",
+    ),
 }
 
 __all__ = [
@@ -47,6 +51,7 @@ __all__ = [
     "prepare_emilia_dataset",
     "merge_parts",
     "prepare_finetune_dataset",
+    "validate_zero_shot_splits",
     "FlowMatchingDataCollator",
     "SimpleTextCollator",
     "SimpleTTSCollator",

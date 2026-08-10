@@ -185,6 +185,8 @@ prepare_finetune_dataset(
     audio_column="audio",
     language_column="language",
     speaker_id_column="speaker_id",
+    session_id_column="session_id",
+    require_cross_session_references=True,
 )
 ```
 
@@ -336,6 +338,17 @@ zero-shot TTS systems such as [YourTTS](https://arxiv.org/abs/2112.02418) and
 provides speaker information while an explicit target-language signal controls
 the synthesized speech. Actual intelligibility and speaker preservation still
 need to be measured for every trained checkpoint and language pair.
+
+### Post-pretraining for WER and voice quality
+
+Post-pretraining is population-level continuation of the shared model, not adaptation to a user or
+evaluation voice. Release speakers remain absent from training, replay, synthetic, and preference
+data; they provide only reference audio at evaluation or inference time.
+
+The staged recipe covers a speaker-disjoint dataset contract, high-quality multilingual
+continuation, cross-session and cross-lingual reference training, hard-text intelligibility
+training, and separate WER/CER, speaker-similarity, and human-listening promotion gates. See
+[Post-Pretraining for Intelligibility and Zero-Shot Voice Cloning](docs/post_pretraining.md).
 
 ### Checkpoint compatibility
 

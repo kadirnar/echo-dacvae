@@ -138,25 +138,62 @@ become learned-duration, multilingual, speaker-conditioned, or cross-lingual. A 
 checkpoint still needs held-out duration error, truncation, intelligibility, and speaker-quality
 evaluation by target/reference language pair.
 
+## G8 — Zero-Shot Voice-Cloning Post-Training (completed for protocol and data contracts)
+
+Evidence:
+
+- `docs/post_pretraining.md` defines population-level continuation after pretraining: high-quality
+  supervised continuation, reference-robust cloning, hard-text intelligibility training, optional
+  transcript-free/self-correction experiments, and human preference refinement only after an
+  explicit trade-off decision.
+- The raw-data contract requires speaker-disjoint train/validation/test sets, at least two
+  utterances per speaker, globally unique utterance IDs when supplied, explicit languages, and
+  optional cross-session coverage. `validate_zero_shot_splits` enforces these rules before costly
+  DACVAE preparation.
+- All speaker-conditioned preparation paths can require deterministic same-speaker,
+  different-utterance, different-session references while preserving target and reference
+  languages independently.
+- Release evaluation forbids target-speaker adapters, LoRA, embedding updates, prompt inversion,
+  optimized cached latents, or any other per-voice training. Evaluation speakers may provide only
+  inference-time reference audio.
+- Promotion keeps WER/CER and external speaker similarity separate. A candidate that improves one
+  while regressing the other stops for human direction instead of hiding the trade-off in one
+  scalar score.
+
+Remaining execution criteria:
+
+- Acquire and audit licensed, consented multilingual multi-session data; record immutable split
+  manifests, quality filters, duplicate checks, and target/reference language-pair coverage.
+- Run the staged training ablations on named GPUs, establish evaluator revisions and baseline
+  distributions, select per-pair gates, and perform language-matched human listening tests.
+- Promote capability metadata only for a checkpoint whose actual training coverage and held-out
+  results demonstrate the declared multilingual, speaker-conditioned, and cross-lingual behavior.
+
 ## Current Cycle
 
-- Cycle 5 hypothesis: a versioned, token-sum duration head can replace script-fragile character
-  heuristics for newly trained weights without changing legacy model shapes or capability claims.
-- Baseline: 38 focused checkpoint, configuration, flow-loss, multilingual-conditioning, and
-  voice-cloning tests pass on the clean `codex/echodit-v2` branch. Legacy inference uses the bounded
-  character heuristic, and checkpoints have no duration architecture contract.
-- Result: EchoDiT v2 adds an opt-in token-contribution duration head, joint frame-count objective,
-  strict checkpoint detection/loading, and automatic learned duration across standard, real-time,
-  and batch inference. Target-language text state and optional reference-speaker state remain
-  separate. Complete verification passes on Python 3.12: 155 tests pass, the two network/GPU-free
-  Cache-DiT integration tests skip because the optional turbo extra is not installed, Ruff lint and
-  format checks are clean, editable `.[dev]` installation succeeds, and both source and wheel
-  distributions build with the new module/configuration included. No physical CUDA, multi-GPU,
-  acoustic-quality, streaming, or concurrent-load run was available in this environment.
-- Stop condition: the software contract is complete, but claiming improved duration, multilingual
-  quality, streaming, 50-client capacity, or sub-100 ms TTFA requires newly trained weights and
-  named-hardware evaluation. Blockwise/causal streaming and codec changes remain separate,
-  checkpoint-breaking experiments requiring human direction and resources.
+- Cycle 6 hypothesis: a speaker-disjoint, optionally cross-session data contract plus a staged
+  population-level post-training protocol can prevent obvious zero-shot evaluation leakage and
+  make WER/voice-quality improvement runs reproducible without introducing target-voice
+  fine-tuning or unapproved metric trade-offs.
+- Baseline: 25 focused speaker-reference, training-schema, multilingual-quality, and evaluator
+  tests pass on the clean `codex/echodit-v2` branch. Reference selection excludes the target row,
+  but raw split leakage and cross-session coverage are not validated, and no consolidated
+  post-pretraining dataset/training protocol exists.
+- Result: `validate_zero_shot_splits` now rejects missing splits/columns, empty splits, speaker
+  leakage, duplicate utterance IDs, speakers without reference peers, and insufficient session
+  diversity. All Hugging Face preparation paths can require deterministic cross-session references.
+  The new post-pretraining guide specifies the manifest, quality filters, sampling, five staged
+  training/evaluation phases, unseen-speaker rules, and separate intelligibility/speaker gates.
+  Complete Python 3.12 verification passes: 160 tests pass, the two network/GPU-free Cache-DiT
+  integration tests skip because the optional turbo extra is not installed, Ruff lint and format
+  checks are clean, editable `.[dev]` installation succeeds, and both source and wheel
+  distributions build with the new API/configuration included.
+- Stop condition: the data and experiment protocol is complete, but this repository has no audited
+  training manifest, named-GPU training run, trained post-training checkpoint, fixed evaluator
+  thresholds, or human listening results. Stage 5 preference optimization and any checkpoint whose
+  WER/speaker-similarity trade-off is not Pareto-safe require human direction. No lower WER, better
+  voice quality, multilingual learning, real streaming, 50-client capacity, or sub-100 ms TTFA is
+  claimed from this software cycle.
 
 ## Research Log
 
@@ -179,6 +216,9 @@ evaluation by target/reference language pair.
 | 2026-08-10 | What architectural work appears in systems that emit audio incrementally? | [CosyVoice 2](https://arxiv.org/abs/2412.10117) and [Qwen3-TTS](https://arxiv.org/abs/2601.15621) | Current streaming systems use causal/chunk-aware generation and a causal or streaming codec/tokenizer path. This supports the existing stop condition: a globally bidirectional ODE followed by whole-utterance DACVAE decode cannot meet the first-playable-packet criterion through serving changes alone. | New blockwise/causal checkpoint design pending |
 | 2026-08-10 | What duration architecture is supported by the closest current DACVAE/flow implementation? | [Irodori-TTS parameter guide](https://github.com/Aratako/Irodori-TTS/blob/main/docs/parameters.md) | Its v3 duration path regresses `log1p(num_frames)` with Huber loss, and its current ablation-selected design sums non-negative per-token frame contributions with optional speaker conditioning. Adopt the token-sum inductive bias as opt-in EchoDiT v2 state, while keeping legacy weights on the heuristic. | Implemented and deterministically tested; acoustic evaluation pending |
 | 2026-08-10 | Is a duration head the only valid flow-TTS alignment design? | [F5-TTS](https://arxiv.org/abs/2410.06885) and [E2 TTS](https://arxiv.org/abs/2406.18009) | No. Both train alignment-free/filler-token flow systems without a separate duration model. Echo DACVAE retains its existing global-flow body and adds only total-frame prediction in this bounded cycle; it does not claim F5/E2-style learned alignment. | Alternative alignment architecture remains a separate experiment |
+| 2026-08-10 | Can ASR error guide post-pretraining checkpoint selection? | [ASR Guided Speech Intelligibility Measure for TTS Model Selection](https://arxiv.org/abs/2006.01463) | In the paper's controlled Hindi experiment, phone-error-guided selection aligned with higher subjective intelligibility better than training loss. Use fixed external WER/CER as one selection dimension, retain evaluator provenance, and require human listening rather than treating ASR as ground truth. | Protocol documented; Echo acoustic baseline pending |
+| 2026-08-10 | Is intelligibility-only cycle training safe for speaker identity? | [Speaker consistency loss and step-wise optimization for semi-supervised joint TTS/ASR](https://arxiv.org/abs/2207.04659) | The authors report that cycle training can make speech easier for ASR while weakening reference-speaker characteristics, and add an explicit speaker-consistency term. Do not optimize Echo against ASR alone; gate WER/CER and external speaker similarity separately. | Pareto promotion rule documented; loss experiment deferred |
+| 2026-08-10 | What is a concrete post-training route to transcript-free cross-lingual prompts? | [X-Voice](https://arxiv.org/abs/2605.05611) | The paper uses standard conditional flow training followed by a separate stage with speaker-consistent synthesized prompt pairs and masked prompt text. Treat this as an isolated future ablation with consent, contamination, and artifact audits—not as a default recipe or existing Echo capability. | Experimental stage documented; not implemented or claimed |
 
 ## Decision Log
 
@@ -199,6 +239,9 @@ evaluation by target/reference language pair.
 | 2026-08-10 | Keep sampled DACVAE encoding as the compatibility default for now | Posterior-mean encoding changes the learned target/reference distribution and is not described by current checkpoint metadata | A versioned codec-encoding contract and controlled scratch-training comparison are ready |
 | 2026-08-10 | Add learned duration/alignment only in a new checkpoint architecture | Character-count duration is weak across scripts, but a predictor adds trained state and cannot be retrofitted truthfully into legacy weights | Revisit after multilingual v2 duration evaluation or before adding learned alignment |
 | 2026-08-10 | Use token-sum EchoDiT v2 duration state and fail closed on metadata | Token contributions expose text-length structure directly; explicit architecture/tensor validation prevents config-only capability claims | A trained multilingual v2 checkpoint is evaluated and a different duration design wins |
+| 2026-08-10 | Improve cloning through population-level continuation, never target-voice adaptation | The deployment goal is zero-shot generalization; per-speaker updates would measure memorization/adaptation rather than reference-conditioned cloning | A separately scoped personalized-voice product with consent and new acceptance criteria is approved |
+| 2026-08-10 | Split speakers before utterance pairing and prefer cross-session references | Speaker overlap or same-recording references leak identity/channel information and inflate zero-shot results | A reviewed evaluation design proves an alternative prevents leakage equally well |
+| 2026-08-10 | Promote post-trained checkpoints on separate intelligibility and speaker gates | ASR optimization can trade away voice identity, and a weighted average can hide that regression | Baselines, listener studies, and an explicitly approved utility function establish a safe trade-off |
 
 ## Risks and Open Questions
 
@@ -226,3 +269,12 @@ evaluation by target/reference language pair.
 - `flow_sigma_min` is stored by `FlowMatchingLoss` but is not used by the implemented straight
   rectified-flow path. Its configuration comment is misleading and should be deprecated or given
   defined semantics in a separately reviewed objective change.
+- No licensed multilingual, multi-session training manifest or trained post-pretraining checkpoint
+  is present in this repository. The new recipe and validation code do not demonstrate lower WER
+  or better speaker similarity.
+- External ASR and speaker-verification scores can be language-, accent-, channel-, and
+  duration-sensitive. Their revisions, normalizers, and baseline distributions must stay fixed,
+  and promotion still requires human listening.
+- True supervised cross-lingual pairs require speakers recorded in multiple languages. Synthetic
+  prompt pairs may expand coverage but can copy teacher artifacts or create consent and data-lineage
+  risks, so they remain a separate gated experiment.
