@@ -4,7 +4,7 @@
 
 The Python package lives in `vyvotts/`. Top-level modules cover inference, training,
 checkpoints, benchmarking, and configuration. Keep specialized code in these subpackages:
-`models/`, `solvers/`, `caching/`, `dacvae/`, `dataset/`, and
+`models/`, `solvers/`, `serving/`, `caching/`, `dacvae/`, `dataset/`, and
 `losses/`. Runtime YAML and TOML files belong in `vyvotts/configs/`; they are included
 in built packages. Tests live in `tests/` and mirror behavior rather than package paths.
 Documentation artwork belongs in `docs/assets/`.
@@ -19,8 +19,16 @@ Documentation artwork belongs in `docs/assets/`.
 - `ruff format --check .` verifies formatting; use `ruff format .` to apply it.
 - `python -m build` creates source and wheel distributions.
 
-Vyvo Turbo has no CLI entry point. Exercise local inference through the Python API shown
+Echo DACVAE has no CLI entry point. Exercise local inference through the Python API shown
 in `README.md`.
+
+## Agent Startup and Scope
+
+Before changing files, read `AGENTS.md`, `agent.md`, `loop.md`, and `goal.md` completely, inspect
+Git status, and preserve unrelated work. Execute exactly the **Next Authorized Development Cycle**
+in `goal.md`; for latency or streaming work also read `docs/inference_optimization.md`. Re-read and
+update `goal.md` at the end of the cycle. Use `$echo-dacvae-development` when that skill is
+available. Commit or push only when the user explicitly authorizes publication.
 
 ## Coding Style & Naming Conventions
 

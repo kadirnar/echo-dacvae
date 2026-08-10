@@ -103,13 +103,22 @@ Completed:
 - Named `quality`, `balanced`, `fast`, and `turbo` generation profiles are packaged and validated.
 - The reproducible benchmark records TTFT, current non-streaming TTFA, checkpoint artifacts,
   hardware, seeds, generation settings, and capability metadata.
+- `vyvotts.serving` provides dependency-free request/language metadata, exact shape buckets,
+  bounded admission/deadline state, deterministic first/continuation scheduling, stage timing,
+  and JSON-compatible aggregate statistics.
+- A clock-injected synthetic suite covers synchronized bursts and steady streams at 1, 8, 16,
+  32, and 50 clients. Synthetic and complete-waveform records explicitly fail the named-GPU
+  streaming-evidence gate.
+- Existing benchmark timing names and values remain intact; additive stage views map generation,
+  decode, and transfer while retaining complete-waveform TTFA semantics.
 
 Remaining acceptance criteria:
 
 - Produce the first independently playable audio packet before the full utterance is generated;
   yielding slices of a completed waveform does not count as model streaming.
-- Add a concurrency-aware serving/batching layer and a load benchmark that reports throughput,
-  queue delay, first-audio median/p95/p99, failures, and GPU memory at 50 or more clients.
+- Connect the scheduling foundation to actual compatible multi-request model execution and run a
+  named-GPU load benchmark that reports throughput, queue delay, first-audio median/p95/p99,
+  failures, and GPU memory at 50 or more clients.
 - Demonstrate p95 time-to-first-audio below 100 ms at 50 concurrent clients on a named single GPU,
   checkpoint, text/duration distribution, language pair, precision, and warmup protocol.
 - Preserve quality with held-out intelligibility and speaker-similarity evaluation for the chosen
@@ -193,30 +202,117 @@ Evidence:
 Remaining execution criteria:
 
 - Profile the current checkpoint and run the compatible optimization matrix on the named target
-  GPU. Add a serving scheduler and load harness without calling its complete waveform streaming.
+  GPU. Integrate actual step-synchronous batch execution behind the implemented scheduler without
+  calling complete-waveform output streaming.
 - Train and evaluate the few-step blockwise student and causal codec; version their checkpoint and
   dataset contracts rather than migrating legacy capabilities implicitly.
 - Demonstrate the SLA and acoustic gates. The research decision does not establish any latency,
   concurrency, multilingual, speaker, or cross-lingual capability for existing weights.
 
+## G10 — Agent-Ready Development Workflow (completed for local orchestration)
+
+Evidence:
+
+- `AGENTS.md`, `agent.md`, and `loop.md` direct every new agent to read the complete operating
+  contract, preserve unrelated work, execute one authorized cycle, verify in layers, re-read this
+  file, and publish only with explicit user authorization.
+- The locally installed `$echo-dacvae-development` skill triggers for EchoDiT, DACVAE,
+  multilingual/cross-lingual, training, checkpoint, TTFA, serving, benchmark, and evaluation work.
+  It preserves capability truth and directs the agent back to repository-owned goals rather than
+  duplicating changing implementation details.
+- G6.1 was deliberately narrow, deterministic, and GPU-free. It produced an honest serving
+  measurement boundary without claiming that the current checkpoint streams or meets the
+  hardware SLA.
+
+This status describes local agent orchestration. It does not add model, serving, training, or
+checkpoint capability, and the personal skill is not part of the Python package.
+
+## Completed Development Cycle — G6.1 Measurement and Scheduling Foundation
+
+Acceptance evidence:
+
+- The implementation is isolated in `vyvotts/serving/` and imports no Torch, serving framework,
+  network client, or optional acceleration package.
+- `ShapeBucketKey` includes checkpoint, profile, precision, text/reference/latent/block buckets,
+  solver step state, and CFG layout. The scheduler batches only exact equal keys and applies
+  stable deadline/readiness/admission ordering.
+- Admission records capacity rejection, absolute first-audio deadlines, bounded queue expiry, and
+  continuation expiry. First blocks are preferred while a configurable streak limit guarantees
+  continuation progress.
+- `StageTiming` and aggregate reports cover queue, conditioning, generation, decode, transfer,
+  packetization, and TTFA with linear p50/p95/p99 calculation.
+- `run_synthetic_load_suite` returns deterministic burst/steady reports for 1, 8, 16, 32, and 50
+  clients. Reports contain counts, reason breakdowns, stage percentiles, throughput, batch-size
+  distribution/history, resource placeholders, and independent target/reference language data.
+- Synthetic reports say `synthetic=true`, `hardware_measured=false`, `model_streaming=false`, and
+  `claim_eligible=false`. Existing benchmark results say `complete_waveform` and keep
+  `named_gpu_streaming_evidence=false`.
+- `README.md`, `docs/serving.md`, and `docs/inference_optimization.md` document the public boundary
+  and the remaining named-GPU and new-checkpoint gates.
+
+No checkpoint, capability metadata, inference signature, or legacy benchmark timing field changed.
+
+## Next Authorized Development Cycle — G6.2 Named-GPU Current-Checkpoint Baseline
+
+Prerequisite and stop condition:
+
+- A human must name and provide access to the target NVIDIA GPU, driver/runtime, and checkpoint
+  artifact. Stop before implementation if that environment is unavailable. Do not add a serving
+  dependency or change a public/checkpoint contract without separate approval.
+
+Objective:
+
+- Establish the honest current-checkpoint ceiling on one named GPU, connect compatible scheduler
+  batches to measured model execution, and preserve `streaming=false` complete-waveform semantics.
+
+Required evidence:
+
+- Record GPU/driver, checkpoint and artifact hash, precision, shapes, profile/solver/steps/CFG,
+  compilation/cache policy, warmup, arrival distribution, and scheduler limits.
+- Measure cold and warm conditioning, every generation step, full decode, transfer, queue delay,
+  complete-waveform TTFA, throughput, failures, batch sizes, and peak GPU memory at 1, 8, 16, 32,
+  and 50 clients for synchronized bursts and steady offered load.
+- Compare eager and the approved current-checkpoint optimizations without claiming playable first
+  audio, true streaming, multilingual capability, or cross-lingual quality.
+- Keep deterministic GPU-free contract tests and add hardware-gated integration coverage. Stop
+  for human direction if quality changes, a new dependency is required, or the named hardware
+  cannot run the workload.
+
 ## Current Cycle
 
-- Cycle 8 hypothesis: a primary-source comparison and a strict measurement contract can identify
-  which inference changes preserve the current checkpoint and which require a separately trained
-  streaming architecture, without making an unverified 50-user/100-ms claim.
-- Baseline: focused benchmark, configuration, realtime-timing, and Cache-DiT tests pass (23 tests,
-  two expected optional Cache-DiT skips). Code inspection confirms full global ODE integration and
-  full DACVAE decode finish before playable audio; the existing TTFT event is only the first
-  completed ODE step. There is no concurrent serving scheduler or load benchmark.
-- Result: `docs/inference_optimization.md` records the compatible optimization matrix, rejects
-  parallel-in-time sampling as the first single-GPU concurrency strategy, specifies a distilled
-  blockwise/causal training architecture, and defines synchronized-burst, steady-stream, quality,
-  and provenance gates. Documentation changes no model behavior or checkpoint capabilities.
-  Editable `.[dev]` installation succeeds, all 160 tests pass with the two expected optional
-  Cache-DiT skips, Ruff lint and format checks are clean, and source/wheel builds succeed.
-- Stop condition: the bounded research and architecture decision is complete. Implementation and
-  performance claims require named GPU access, a serving dependency decision, newly trained
-  checkpoints/codecs, and acoustic evaluation; those are separate development cycles.
+- Cycle 10 hypothesis: a pure-Python exact-bucket scheduler plus clock-injected load simulation can
+  make G6 serving semantics deterministic and testable without fabricating model, GPU, audio, or
+  streaming evidence.
+- Baseline: 17 focused timing, solver-benchmark, packaging, and lazy-import tests passed in the
+  repository Python 3.12 virtual environment. Bare `python` was unavailable, so every required
+  command used `.venv/bin/python` or `.venv/bin/ruff`. No `vyvotts/serving/` package, concurrent
+  scheduler, stage schema, or load harness existed; benchmark TTFA meant complete waveform only.
+- Result: exact bucket isolation, admission/capacity/deadline states, bounded queue delay,
+  first-block priority with deterministic continuation fairness, stage timing, p50/p95/p99 load
+  statistics, JSON writing, and burst/steady matrices are implemented. Target and reference
+  languages remain separate in workload, request, state, and result records. Complete-waveform
+  benchmark fields and signatures remain compatible and gain only additive stage/evidence data.
+- Verification: 26 focused tests passed; editable `.[dev]` installation succeeded; all 176 tests
+  passed with two expected skips for the uninstalled optional Cache-DiT integration; `ruff check
+  .` passed; `ruff format --check .` reported all 98 files formatted; and `python -m build`
+  produced `vyvotts-0.2.0.tar.gz` and `vyvotts-0.2.0-py3-none-any.whl`. Archive inspection found
+  all five serving modules in both artifacts and the four new test files in the sdist.
+- Skipped hardware evidence: no CUDA GPU, checkpoint download, network request, generated audio,
+  actual multi-request ODE execution, or named-GPU load run was used. Therefore no streaming,
+  multilingual checkpoint, 50-user, or sub-100-ms claim is made.
+- Decisions: use exact full-key equality rather than partial compatibility; expire queue delay
+  separately from absolute first-audio completion deadlines; prefer first blocks but force one
+  continuation batch after a bounded streak; and adapt legacy benchmark timings instead of
+  renaming or redefining them.
+- Remaining risks and questions: synthetic fixed batch times model scheduler behavior only; actual
+  batch scaling, GPU memory, compile misses, conditioning reuse, execution failure recovery, and
+  acoustic effects remain unmeasured. G6.2 requires a human-provided named NVIDIA environment.
+- Changed files: `README.md`, `docs/inference_optimization.md`, `docs/serving.md`,
+  `vyvotts/benchmark.py`, `vyvotts/benchmark_solvers.py`, `vyvotts/serving/__init__.py`,
+  `vyvotts/serving/load.py`, `vyvotts/serving/metadata.py`, `vyvotts/serving/scheduler.py`,
+  `vyvotts/serving/timing.py`, `tests/test_benchmark_compatibility.py`,
+  `tests/test_serving_load.py`, `tests/test_serving_metadata.py`,
+  `tests/test_serving_scheduler.py`, and this file.
 
 ## Research Log
 
@@ -231,7 +327,7 @@ Remaining execution criteria:
 | 2026-08-10 | Would richer phonological conditioning help unseen languages? | [Dynamic Language and Phonology Embedding](https://arxiv.org/abs/2212.03435) | Potential future experiment, but adding phonology features now would change training data and checkpoint architecture without a baseline. | Deferred pending multilingual checkpoint evaluation |
 | 2026-08-10 | What rank identifies a GPU process in a multi-node DDP launch? | [PyTorch multi-node DDP tutorial](https://docs.pytorch.org/tutorials/intermediate/ddp_series_multinode.html) | `torchrun` supplies `LOCAL_RANK` per process; select that CUDA device before allocating the model or codec and keep global `RANK` separate for main-process work. | Implemented and contract tested; CUDA smoke run pending |
 | 2026-08-10 | Can the current global flow model become genuinely streaming by slicing decoded output? | [StreamFlow](https://arxiv.org/abs/2506.23986) | No. The paper identifies the global receptive field as the streaming obstacle and trains block-wise guided attention. Treat decoder chunking or post-hoc waveform slicing as transport behavior, not model streaming. | Architecture experiment deferred; acceptance criterion recorded |
-| 2026-08-10 | How should 50-client single-GPU capacity be established? | [NVIDIA Triton dynamic batching guide](https://docs.nvidia.com/deeplearning/triton-inference-server/user-guide/docs/user_guide/optimization.html) | Dynamic batching can improve concurrent throughput, but batch size/delay must be tuned and measured against the latency budget with a load tool. Record queueing separately from compute. | Serving layer and load benchmark pending |
+| 2026-08-10 | How should 50-client single-GPU capacity be established? | [NVIDIA Triton dynamic batching guide](https://docs.nvidia.com/deeplearning/triton-inference-server/user-guide/docs/user_guide/optimization.html) | Dynamic batching can improve concurrent throughput, but batch size/delay must be tuned and measured against the latency budget with a load tool. Record queueing separately from compute. | Scheduler/load schema implemented; named-GPU execution pending |
 | 2026-08-10 | Does the bundled waveform codec produce deterministic training targets? | [Meta DACVAE repository](https://github.com/facebookresearch/dacvae) | No. The official continuous VAE path samples `mean + noise * std`; the bundled source retains that behavior. Posterior-mean encoding is a useful experiment, but changing it silently would alter both target and reference distributions for checkpoints trained on samples. | Risk recorded; explicit codec-encoding metadata needed before adoption |
 | 2026-08-10 | How does the closest current Echo-style implementation handle duration, codec latents, and padding? | [Irodori-TTS repository](https://github.com/Aratako/Irodori-TTS) | The current implementation uses a 32-dimensional codec, deterministic posterior-mean encoding, an integrated duration predictor, inverse-normal-CDF timestep stratification, and the target latent mask inside joint attention. Adopt the two checkpoint-compatible correctness fixes; treat the other choices as new-training experiments. | Sampler and attention masking implemented and regression tested |
 | 2026-08-10 | Is codec reconstruction quality alone enough to choose a TTS latent space? | [LongCat-AudioDiT](https://arxiv.org/abs/2603.29339) | No. Its ablations report that the best reconstruction codec was not the best downstream TTS interface, and favor a smaller, lower-rate VAE latent in that system. Benchmark Vyvo's 128-dimensional, approximately 86-Hz representation against smaller/lower-rate alternatives instead of assuming codec fidelity transfers to TTS quality. | Versioned codec ablation pending |
@@ -239,7 +335,7 @@ Remaining execution criteria:
 | 2026-08-10 | What architectural work appears in systems that emit audio incrementally? | [CosyVoice 2](https://arxiv.org/abs/2412.10117) and [Qwen3-TTS](https://arxiv.org/abs/2601.15621) | Current streaming systems use causal/chunk-aware generation and a causal or streaming codec/tokenizer path. This supports the existing stop condition: a globally bidirectional ODE followed by whole-utterance DACVAE decode cannot meet the first-playable-packet criterion through serving changes alone. | New blockwise/causal checkpoint design pending |
 | 2026-08-10 | Can purpose-trained flow/codec systems approach a true 100-ms first packet? | [StreamFlow](https://arxiv.org/abs/2506.23986), [Qwen3-TTS](https://arxiv.org/abs/2601.15621), and [Ultra-Low Latency End-to-End Streaming TTS](https://arxiv.org/abs/2604.12438) | Yes on different architectures: the papers report 180 ms, 97 ms, and 48.99 ms respectively. The sub-100 results use blockwise/discrete causal paths and do not transfer to Echo's current global ODE plus full DACVAE decode. | Feasibility evidence only; Echo benchmark pending |
 | 2026-08-10 | What removes the sequential ODE-step bottleneck while retaining zero-shot conditioning? | [FlashSpeech](https://arxiv.org/abs/2404.14700) and [DSFlow](https://arxiv.org/abs/2602.09041) | Consistency/flow distillation can train one- or few-step students. Adopt one- and two-step-per-block candidates for a new checkpoint, with separate multilingual intelligibility and speaker-similarity gates. | Training experiment pending |
-| 2026-08-10 | Should one GPU parallelize denoising time or concurrent users first? | [Parallel-in-Time Diffusion Sampling](https://openreview.net/forum?id=VVV5lGwuyQ) and [NVIDIA Triton dynamic batching](https://docs.nvidia.com/deeplearning/triton-inference-server/user-guide/docs/user_guide/optimization.html) | Parallel-in-time adds simultaneous evaluations and memory; 50 compatible requests already expose parallel work. Prioritize step-synchronous request batching with bounded queue delay, and run parallel-in-time only if profiling finds unused compute. | Scheduler/load implementation pending |
+| 2026-08-10 | Should one GPU parallelize denoising time or concurrent users first? | [Parallel-in-Time Diffusion Sampling](https://openreview.net/forum?id=VVV5lGwuyQ) and [NVIDIA Triton dynamic batching](https://docs.nvidia.com/deeplearning/triton-inference-server/user-guide/docs/user_guide/optimization.html) | Parallel-in-time adds simultaneous evaluations and memory; 50 compatible requests already expose parallel work. Prioritize step-synchronous request batching with bounded queue delay, and run parallel-in-time only if profiling finds unused compute. | Deterministic scheduler/load contract implemented; GPU execution pending |
 | 2026-08-10 | Which launch and feature-reuse optimizations preserve the current model contract? | [PyTorch CUDA graphs](https://pytorch.org/blog/accelerating-pytorch-with-cuda-graphs/) and [Cache-DiT](https://github.com/vipshop/cache-dit) | Fixed-shape graph replay reduces launch overhead and feature caching can remove later-step work. Both need Echo-specific measurement and neither makes a globally generated prefix independently playable. | Compile/cache support exists; bucketed serving ablation pending |
 | 2026-08-10 | Can diffusion quantization results be assumed safe for TTS voice cloning? | [TensorRT quantization schemes](https://docs.nvidia.com/deeplearning/tensorrt/latest/inference-library/quantized-types-schemes.html) and [Q-DiT](https://arxiv.org/abs/2406.17343) | No. Start with BF16/FP16, gate supported FP8 engines on speech metrics, and consider INT8/INT4 only after WER/CER, speaker similarity, artifact, and listener evaluation. Image/video quality results are not acoustic evidence. | Hardware-specific experiment pending |
 | 2026-08-10 | What duration architecture is supported by the closest current DACVAE/flow implementation? | [Irodori-TTS parameter guide](https://github.com/Aratako/Irodori-TTS/blob/main/docs/parameters.md) | Its v3 duration path regresses `log1p(num_frames)` with Huber loss, and its current ablation-selected design sums non-negative per-token frame contributions with optional speaker conditioning. Adopt the token-sum inductive bias as opt-in EchoDiT v2 state, while keeping legacy weights on the heuristic. | Implemented and deterministically tested; acoustic evaluation pending |
@@ -274,6 +370,11 @@ Remaining execution criteria:
 | 2026-08-10 | Prioritize step-synchronous request batching over parallel-in-time diffusion on one GPU | Fifty concurrent requests provide parallel work without multiplying denoising evaluations; queue delay and memory remain explicit SLA costs | Profiling shows idle GPU capacity and a ParaDiGMS ablation wins end-to-end p95 |
 | 2026-08-10 | Train one/two-step blocks with a causal lower-rate codec for true TTFA | Published low-latency systems change generator causality and codec/tokenizer behavior; current 86-Hz global DACVAE latents cannot be made causal by serving configuration | A different measured architecture passes all latency and acoustic gates |
 | 2026-08-10 | Treat reduced-precision engines as versioned, quality-gated deployment artifacts | Hardware formats, engine profiles, and calibration affect compatibility; speech errors and speaker drift cannot be inferred from image-model quality scores | A validated engine/checkpoint contract and acoustic baseline exist |
+| 2026-08-10 | Keep `goal.md` authoritative and the local skill procedural | Repository goals change with evidence and are version-controlled; a thin skill can reliably discover and execute them without duplicating stale technical state | The workflow moves to a different orchestration system |
+| 2026-08-10 | Implement deterministic serving contracts before GPU integration | Bucket, deadline, timing, serialization, and load-statistics semantics can be tested without a serving framework or fabricated hardware result | G6.1 passes and a named-GPU integration cycle is authorized |
+| 2026-08-10 | Require exact full-key equality for a scheduled batch | Checkpoint, precision, every padded shape, solver step, and CFG layout can change graph or tensor compatibility; partial matching risks invalid execution | A measured executor proves a documented field can be safely relaxed |
+| 2026-08-10 | Bound first-block preference with deterministic continuation fairness | Unbounded first priority can starve admitted streams, while continuation-only priority can miss new-request deadlines | Named-GPU load traces establish a better deadline/slack policy |
+| 2026-08-10 | Add stage views without renaming legacy benchmark timings | Existing TTFA is complete-waveform availability and existing consumers may depend on its fields; additive evidence preserves compatibility and technical truth | A versioned benchmark schema migration is approved |
 
 ## Risks and Open Questions
 
@@ -291,6 +392,11 @@ Remaining execution criteria:
   not be introduced as an inference-only compatibility shim.
 - Existing RTX timing tables are single-request measurements, not evidence for 50 concurrent
   users or sub-100 ms first audio. No serving SLA is currently demonstrated.
+- Synthetic service durations and batch-size distributions validate scheduler/report behavior only.
+  The scheduler is not connected to actual EchoDiT/DACVAE execution, so GPU scaling, memory,
+  compile misses, and real failure recovery remain unknown.
+- Complete-waveform benchmark stage views use zero queue for direct calls and zero packetization
+  because no first packet exists; neither value means the current model emits audio incrementally.
 - "50 concurrent users" is ambiguous between a synchronized admission burst and 50 continuing
   streams. The load gate must test both; a system that passes only one cannot claim the target.
 - Queue delay, compilation misses, graph-bucket padding, cache approximation, and reduced precision
@@ -315,3 +421,6 @@ Remaining execution criteria:
 - True supervised cross-lingual pairs require speakers recorded in multiple languages. Synthetic
   prompt pairs may expand coverage but can copy teacher artifacts or create consent and data-lineage
   risks, so they remain a separate gated experiment.
+- `$echo-dacvae-development` is installed in the local Codex skill directory and is not packaged
+  with the repository. A different machine must install or recreate the skill; repository-owned
+  `AGENTS.md`, `agent.md`, `loop.md`, and `goal.md` remain the portable source of truth.

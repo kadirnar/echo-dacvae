@@ -26,6 +26,7 @@ from vyvotts.dacvae import DACVAE_BACKENDS
 from vyvotts.inference_realtime import RealtimeTTSInference
 from vyvotts.languages import DEFAULT_LANGUAGE, normalize_language
 from vyvotts.quality import audio_metrics, evaluate_audio_file
+from vyvotts.serving import StageTiming, non_claim_evidence, summarize_stage_timings
 
 
 def _markdown_table(result: dict) -> str:
@@ -184,6 +185,7 @@ def compare_solvers(
                 language=language,
             )
             row = {"run": index + 1, **timings}
+            row["stages"] = StageTiming.from_complete_waveform_timings(timings).to_dict()
             if index < warmup_runs:
                 warmups.append(row)
             else:
@@ -205,6 +207,9 @@ def compare_solvers(
         summary = {
             name: summarize([float(row[name]) for row in measurements]) for name in timing_names
         }
+        summary["stages"] = summarize_stage_timings(
+            StageTiming.from_complete_waveform_timings(row) for row in measurements
+        )
         median_rtf = summary["ttfa"]["median_s"] / (audio.numel() / tts.sample_rate)
         quality = (
             evaluate_audio_file(audio_path, text, device=device, language=language)
@@ -280,6 +285,16 @@ def compare_solvers(
     result = {
         "schema_version": 2,
         "created_at": datetime.now(timezone.utc).isoformat(),
+        "evidence": non_claim_evidence(
+            result_kind="complete_waveform_solver_comparison",
+            synthetic=False,
+            hardware_measured=True,
+        ),
+        "definitions": {
+            "ttft": "Internal first completed ODE step; not playable audio.",
+            "ttfa": "Complete non-streaming waveform availability on CPU.",
+            "streaming": False,
+        },
         "model": {
             "hf_id": resolved_model_hf_id,
             "requested_source": requested_checkpoint,

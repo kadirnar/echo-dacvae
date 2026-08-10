@@ -157,6 +157,32 @@ The first training candidate should combine:
 4. Separate target-language and reference-language inputs throughout training and evaluation.
    Streaming metadata must never imply multilingual or speaker capability on its own.
 
+## Implemented measurement and scheduling foundation
+
+`vyvotts.serving` implements the GPU-free G6.1 contract that precedes model integration. The
+package uses only the Python standard library and the repository's language registry. It adds no
+serving framework, checkpoint fields, model execution, codec behavior, or capability inference.
+
+The boundary provides:
+
+- an exact `ShapeBucketKey` containing checkpoint identity, generation profile, precision, text,
+  reference, latent and block buckets, solver step state, and CFG layout;
+- `RequestMetadata` with independent target-text and reference-audio languages plus absolute
+  first-audio deadlines;
+- `DeadlineBatchScheduler`, which caps admission and batch size, expires bounded queues, batches
+  only identical keys, uses deadline/insertion ordering, prefers first blocks, and forces a
+  continuation batch after a configured first-block streak;
+- `StageTiming` for queue, conditioning, generation, decode, transfer, packetization, and TTFA,
+  including an adapter that preserves the existing complete-waveform benchmark fields;
+- an injected `ManualClock` load harness and a standard matrix for synchronized bursts and steady
+  streams at 1, 8, 16, 32, and 50 clients.
+
+Synthetic reports include submitted/admitted/completed/rejected/timed-out/failed counts, reason
+breakdowns, p50/p95/p99 stage timing, throughput, batch-size distribution, per-request language
+metadata, workload provenance, and explicit null GPU resource fields. They are always marked as
+synthetic, non-streaming, non-audio, and ineligible for named-GPU claims. See
+[`serving.md`](serving.md) for the public contract and examples.
+
 ## Bounded experiment plan
 
 ### Phase 0 — establish the honest ceiling
@@ -169,9 +195,10 @@ later claim.
 ### Phase 1 — optimize the existing checkpoint
 
 Benchmark BF16/FP16, compile modes, explicit graph buckets, fused CFG, Cache-DiT settings, and
-step-synchronous dynamic batching. Add reference-conditioning caching only with the privacy-safe
-key and lifetime above. This phase can improve complete-audio latency and offline throughput, but
-must continue to report `streaming=false`.
+integrate step-synchronous model execution behind the existing scheduling boundary. Add
+reference-conditioning caching only with the privacy-safe key and lifetime above. This phase can
+improve complete-audio latency and offline throughput, but must continue to report
+`streaming=false`.
 
 Stop for human direction if the best measured system requires a quality regression, an unsupported
 precision format, or a different serving dependency. Do not relabel complete-waveform latency as
