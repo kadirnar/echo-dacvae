@@ -431,6 +431,10 @@ sub-100 ms target must be demonstrated for a named GPU, checkpoint, text and
 duration distribution, language pair, precision, warmups, and batch-delay
 policy; it is not established by the current RTX single-request tables.
 
+The primary-source research, compatible optimization matrix, proposed blockwise/causal
+architecture, scheduler design, and reproducible 50-client release gate are documented in
+[`docs/inference_optimization.md`](docs/inference_optimization.md).
+
 ## Notes
 
 - Available profiles: `quality`, `balanced`, `fast`, and `turbo`.

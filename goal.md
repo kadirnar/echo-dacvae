@@ -169,22 +169,54 @@ Remaining execution criteria:
 - Promote capability metadata only for a checkpoint whose actual training coverage and held-out
   results demonstrate the declared multilingual, speaker-conditioned, and cross-lingual behavior.
 
+## G9 — Single-GPU Diffusion Inference Research (completed for architecture decision)
+
+Evidence:
+
+- `docs/inference_optimization.md` separates current-checkpoint throughput work from the new
+  training and codec work required for true streaming. It defines first playable audio rather than
+  an internal ODE event as TTFA.
+- The documented capacity model treats a 50-request synchronized burst and 50 continuously active
+  streams as separate tests. It budgets admission/queue, conditioning, first-block generation,
+  causal decode, transfer, and packetization independently.
+- The optimization matrix covers static compilation/CUDA graphs, step-synchronous dynamic
+  batching, fused CFG, Cache-DiT, attention, reduced precision, reference caching, solver
+  schedules, and parallel-in-time diffusion without transferring image-model speed or quality
+  results to speech.
+- The recommended new-checkpoint path combines a one- or two-step distilled blockwise generator,
+  a causal lower-rate codec, deadline-aware first/continuation scheduling, and independent target
+  and reference language conditioning.
+- The release gate requires a named GPU, synchronized-burst and steady-stream tests, true p95 TTFA
+  below 100 ms for at least 50 clients, continuation stability, artifact provenance, and reviewed
+  intelligibility and speaker-preservation results.
+
+Remaining execution criteria:
+
+- Profile the current checkpoint and run the compatible optimization matrix on the named target
+  GPU. Add a serving scheduler and load harness without calling its complete waveform streaming.
+- Train and evaluate the few-step blockwise student and causal codec; version their checkpoint and
+  dataset contracts rather than migrating legacy capabilities implicitly.
+- Demonstrate the SLA and acoustic gates. The research decision does not establish any latency,
+  concurrency, multilingual, speaker, or cross-lingual capability for existing weights.
+
 ## Current Cycle
 
-- Cycle 7 hypothesis: replacing inherited Vyvo-branded README artwork with an exact Echo DACVAE
-  hero will make the public repository identity consistent without changing technical claims.
-- Baseline: the README heading and alt text say Echo DACVAE, but the rendered 2560x1066 hero visibly
-  says `Vyvo Turbo` and points to `docs/assets/vyvo-turbo-hero.png`.
-- Result: a new 1939x811 ultra-wide hero uses the exact text `Echo DACVAE`, an abstract waveform,
-  codec rings, and neural geometry. The generated PNG is stored at
-  `docs/assets/echo-dacvae-hero.png`; the README references that file, and both the original PNG and
-  a converted preview were visually inspected. No benchmark, model-quality, or capability text was
-  added to the artwork. Focused packaging tests pass, editable `.[dev]` installation succeeds, all
-  160 tests pass with the two expected optional Cache-DiT skips, Ruff lint and format checks are
-  clean, and source/wheel builds succeed.
-- Stop condition: the documentation-only branding correction is complete. It does not change any
-  checkpoint or demonstrate multilingual learning, voice quality, streaming, concurrency, or
-  latency performance.
+- Cycle 8 hypothesis: a primary-source comparison and a strict measurement contract can identify
+  which inference changes preserve the current checkpoint and which require a separately trained
+  streaming architecture, without making an unverified 50-user/100-ms claim.
+- Baseline: focused benchmark, configuration, realtime-timing, and Cache-DiT tests pass (23 tests,
+  two expected optional Cache-DiT skips). Code inspection confirms full global ODE integration and
+  full DACVAE decode finish before playable audio; the existing TTFT event is only the first
+  completed ODE step. There is no concurrent serving scheduler or load benchmark.
+- Result: `docs/inference_optimization.md` records the compatible optimization matrix, rejects
+  parallel-in-time sampling as the first single-GPU concurrency strategy, specifies a distilled
+  blockwise/causal training architecture, and defines synchronized-burst, steady-stream, quality,
+  and provenance gates. Documentation changes no model behavior or checkpoint capabilities.
+  Editable `.[dev]` installation succeeds, all 160 tests pass with the two expected optional
+  Cache-DiT skips, Ruff lint and format checks are clean, and source/wheel builds succeed.
+- Stop condition: the bounded research and architecture decision is complete. Implementation and
+  performance claims require named GPU access, a serving dependency decision, newly trained
+  checkpoints/codecs, and acoustic evaluation; those are separate development cycles.
 
 ## Research Log
 
@@ -205,6 +237,11 @@ Remaining execution criteria:
 | 2026-08-10 | Is codec reconstruction quality alone enough to choose a TTS latent space? | [LongCat-AudioDiT](https://arxiv.org/abs/2603.29339) | No. Its ablations report that the best reconstruction codec was not the best downstream TTS interface, and favor a smaller, lower-rate VAE latent in that system. Benchmark Vyvo's 128-dimensional, approximately 86-Hz representation against smaller/lower-rate alternatives instead of assuming codec fidelity transfers to TTS quality. | Versioned codec ablation pending |
 | 2026-08-10 | What handles alignment and output length in a strong non-autoregressive flow model? | [F5-TTS](https://arxiv.org/abs/2410.06885) | F5-TTS pads text to the speech sequence and refines it with a ConvNeXt text module; its published system is trained for the alignment behavior. EchoDiT v2 now has total-frame prediction, but not an equivalent learned text/speech alignment mechanism. | Total-duration infrastructure implemented; alignment experiment pending |
 | 2026-08-10 | What architectural work appears in systems that emit audio incrementally? | [CosyVoice 2](https://arxiv.org/abs/2412.10117) and [Qwen3-TTS](https://arxiv.org/abs/2601.15621) | Current streaming systems use causal/chunk-aware generation and a causal or streaming codec/tokenizer path. This supports the existing stop condition: a globally bidirectional ODE followed by whole-utterance DACVAE decode cannot meet the first-playable-packet criterion through serving changes alone. | New blockwise/causal checkpoint design pending |
+| 2026-08-10 | Can purpose-trained flow/codec systems approach a true 100-ms first packet? | [StreamFlow](https://arxiv.org/abs/2506.23986), [Qwen3-TTS](https://arxiv.org/abs/2601.15621), and [Ultra-Low Latency End-to-End Streaming TTS](https://arxiv.org/abs/2604.12438) | Yes on different architectures: the papers report 180 ms, 97 ms, and 48.99 ms respectively. The sub-100 results use blockwise/discrete causal paths and do not transfer to Echo's current global ODE plus full DACVAE decode. | Feasibility evidence only; Echo benchmark pending |
+| 2026-08-10 | What removes the sequential ODE-step bottleneck while retaining zero-shot conditioning? | [FlashSpeech](https://arxiv.org/abs/2404.14700) and [DSFlow](https://arxiv.org/abs/2602.09041) | Consistency/flow distillation can train one- or few-step students. Adopt one- and two-step-per-block candidates for a new checkpoint, with separate multilingual intelligibility and speaker-similarity gates. | Training experiment pending |
+| 2026-08-10 | Should one GPU parallelize denoising time or concurrent users first? | [Parallel-in-Time Diffusion Sampling](https://openreview.net/forum?id=VVV5lGwuyQ) and [NVIDIA Triton dynamic batching](https://docs.nvidia.com/deeplearning/triton-inference-server/user-guide/docs/user_guide/optimization.html) | Parallel-in-time adds simultaneous evaluations and memory; 50 compatible requests already expose parallel work. Prioritize step-synchronous request batching with bounded queue delay, and run parallel-in-time only if profiling finds unused compute. | Scheduler/load implementation pending |
+| 2026-08-10 | Which launch and feature-reuse optimizations preserve the current model contract? | [PyTorch CUDA graphs](https://pytorch.org/blog/accelerating-pytorch-with-cuda-graphs/) and [Cache-DiT](https://github.com/vipshop/cache-dit) | Fixed-shape graph replay reduces launch overhead and feature caching can remove later-step work. Both need Echo-specific measurement and neither makes a globally generated prefix independently playable. | Compile/cache support exists; bucketed serving ablation pending |
+| 2026-08-10 | Can diffusion quantization results be assumed safe for TTS voice cloning? | [TensorRT quantization schemes](https://docs.nvidia.com/deeplearning/tensorrt/latest/inference-library/quantized-types-schemes.html) and [Q-DiT](https://arxiv.org/abs/2406.17343) | No. Start with BF16/FP16, gate supported FP8 engines on speech metrics, and consider INT8/INT4 only after WER/CER, speaker similarity, artifact, and listener evaluation. Image/video quality results are not acoustic evidence. | Hardware-specific experiment pending |
 | 2026-08-10 | What duration architecture is supported by the closest current DACVAE/flow implementation? | [Irodori-TTS parameter guide](https://github.com/Aratako/Irodori-TTS/blob/main/docs/parameters.md) | Its v3 duration path regresses `log1p(num_frames)` with Huber loss, and its current ablation-selected design sums non-negative per-token frame contributions with optional speaker conditioning. Adopt the token-sum inductive bias as opt-in EchoDiT v2 state, while keeping legacy weights on the heuristic. | Implemented and deterministically tested; acoustic evaluation pending |
 | 2026-08-10 | Is a duration head the only valid flow-TTS alignment design? | [F5-TTS](https://arxiv.org/abs/2410.06885) and [E2 TTS](https://arxiv.org/abs/2406.18009) | No. Both train alignment-free/filler-token flow systems without a separate duration model. Echo DACVAE retains its existing global-flow body and adds only total-frame prediction in this bounded cycle; it does not claim F5/E2-style learned alignment. | Alternative alignment architecture remains a separate experiment |
 | 2026-08-10 | Can ASR error guide post-pretraining checkpoint selection? | [ASR Guided Speech Intelligibility Measure for TTS Model Selection](https://arxiv.org/abs/2006.01463) | In the paper's controlled Hindi experiment, phone-error-guided selection aligned with higher subjective intelligibility better than training loss. Use fixed external WER/CER as one selection dimension, retain evaluator provenance, and require human listening rather than treating ASR as ground truth. | Protocol documented; Echo acoustic baseline pending |
@@ -233,6 +270,10 @@ Remaining execution criteria:
 | 2026-08-10 | Improve cloning through population-level continuation, never target-voice adaptation | The deployment goal is zero-shot generalization; per-speaker updates would measure memorization/adaptation rather than reference-conditioned cloning | A separately scoped personalized-voice product with consent and new acceptance criteria is approved |
 | 2026-08-10 | Split speakers before utterance pairing and prefer cross-session references | Speaker overlap or same-recording references leak identity/channel information and inflate zero-shot results | A reviewed evaluation design proves an alternative prevents leakage equally well |
 | 2026-08-10 | Promote post-trained checkpoints on separate intelligibility and speaker gates | ASR optimization can trade away voice identity, and a weighted average can hide that regression | Baselines, listener studies, and an explicitly approved utility function establish a safe trade-off |
+| 2026-08-10 | Split latency work into current-checkpoint throughput and a new streaming checkpoint | Compilation, caching, batching, and precision can accelerate the current global path but cannot emit a final latent prefix or playable audio before full integration/decode | A trained incremental architecture changes the dependency boundary |
+| 2026-08-10 | Prioritize step-synchronous request batching over parallel-in-time diffusion on one GPU | Fifty concurrent requests provide parallel work without multiplying denoising evaluations; queue delay and memory remain explicit SLA costs | Profiling shows idle GPU capacity and a ParaDiGMS ablation wins end-to-end p95 |
+| 2026-08-10 | Train one/two-step blocks with a causal lower-rate codec for true TTFA | Published low-latency systems change generator causality and codec/tokenizer behavior; current 86-Hz global DACVAE latents cannot be made causal by serving configuration | A different measured architecture passes all latency and acoustic gates |
+| 2026-08-10 | Treat reduced-precision engines as versioned, quality-gated deployment artifacts | Hardware formats, engine profiles, and calibration affect compatibility; speech errors and speaker drift cannot be inferred from image-model quality scores | A validated engine/checkpoint contract and acoustic baseline exist |
 
 ## Risks and Open Questions
 
@@ -250,6 +291,11 @@ Remaining execution criteria:
   not be introduced as an inference-only compatibility shim.
 - Existing RTX timing tables are single-request measurements, not evidence for 50 concurrent
   users or sub-100 ms first audio. No serving SLA is currently demonstrated.
+- "50 concurrent users" is ambiguous between a synchronized admission burst and 50 continuing
+  streams. The load gate must test both; a system that passes only one cannot claim the target.
+- Queue delay, compilation misses, graph-bucket padding, cache approximation, and reduced precision
+  can each consume the latency or acoustic-quality budget. Stage timings and evaluator results must
+  stay visible rather than being hidden in one aggregate throughput number.
 - Legacy output duration is estimated from Unicode character count and a fixed
   characters-per-second rate. EchoDiT v2 provides trainable duration infrastructure, but no v2
   checkpoint has yet been trained or evaluated across writing systems, speaking rates, and
