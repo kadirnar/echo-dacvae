@@ -171,29 +171,20 @@ Remaining execution criteria:
 
 ## Current Cycle
 
-- Cycle 6 hypothesis: a speaker-disjoint, optionally cross-session data contract plus a staged
-  population-level post-training protocol can prevent obvious zero-shot evaluation leakage and
-  make WER/voice-quality improvement runs reproducible without introducing target-voice
-  fine-tuning or unapproved metric trade-offs.
-- Baseline: 25 focused speaker-reference, training-schema, multilingual-quality, and evaluator
-  tests pass on the clean `codex/echodit-v2` branch. Reference selection excludes the target row,
-  but raw split leakage and cross-session coverage are not validated, and no consolidated
-  post-pretraining dataset/training protocol exists.
-- Result: `validate_zero_shot_splits` now rejects missing splits/columns, empty splits, speaker
-  leakage, duplicate utterance IDs, speakers without reference peers, and insufficient session
-  diversity. All Hugging Face preparation paths can require deterministic cross-session references.
-  The new post-pretraining guide specifies the manifest, quality filters, sampling, five staged
-  training/evaluation phases, unseen-speaker rules, and separate intelligibility/speaker gates.
-  Complete Python 3.12 verification passes: 160 tests pass, the two network/GPU-free Cache-DiT
-  integration tests skip because the optional turbo extra is not installed, Ruff lint and format
-  checks are clean, editable `.[dev]` installation succeeds, and both source and wheel
-  distributions build with the new API/configuration included.
-- Stop condition: the data and experiment protocol is complete, but this repository has no audited
-  training manifest, named-GPU training run, trained post-training checkpoint, fixed evaluator
-  thresholds, or human listening results. Stage 5 preference optimization and any checkpoint whose
-  WER/speaker-similarity trade-off is not Pareto-safe require human direction. No lower WER, better
-  voice quality, multilingual learning, real streaming, 50-client capacity, or sub-100 ms TTFA is
-  claimed from this software cycle.
+- Cycle 7 hypothesis: replacing inherited Vyvo-branded README artwork with an exact Echo DACVAE
+  hero will make the public repository identity consistent without changing technical claims.
+- Baseline: the README heading and alt text say Echo DACVAE, but the rendered 2560x1066 hero visibly
+  says `Vyvo Turbo` and points to `docs/assets/vyvo-turbo-hero.png`.
+- Result: a new 1939x811 ultra-wide hero uses the exact text `Echo DACVAE`, an abstract waveform,
+  codec rings, and neural geometry. The generated PNG is stored at
+  `docs/assets/echo-dacvae-hero.png`; the README references that file, and both the original PNG and
+  a converted preview were visually inspected. No benchmark, model-quality, or capability text was
+  added to the artwork. Focused packaging tests pass, editable `.[dev]` installation succeeds, all
+  160 tests pass with the two expected optional Cache-DiT skips, Ruff lint and format checks are
+  clean, and source/wheel builds succeed.
+- Stop condition: the documentation-only branding correction is complete. It does not change any
+  checkpoint or demonstrate multilingual learning, voice quality, streaming, concurrency, or
+  latency performance.
 
 ## Research Log
 

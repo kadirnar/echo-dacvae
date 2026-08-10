@@ -1,6 +1,6 @@
 # Echo DACVAE
 
-![Echo DACVAE neural speech synthesis](docs/assets/vyvo-turbo-hero.png)
+![Echo DACVAE neural speech synthesis](docs/assets/echo-dacvae-hero.png)
 
 Fast experimental text-to-speech generation with EchoDiT, flow matching, and
 DACVAE. The default `Vyvo/echo-ft` checkpoint is English-only and does not
