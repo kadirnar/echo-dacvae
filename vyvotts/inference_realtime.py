@@ -51,6 +51,7 @@ class RealtimeTTSInference(FlowMatchingTTSInference):
         timestep_embed_size: int = 256,
         adaln_rank: int = 128,
         norm_eps: float = 1e-6,
+        use_duration_predictor: bool | None = None,
     ):
         super().__init__(
             flow_model_path=flow_model_path,
@@ -73,6 +74,7 @@ class RealtimeTTSInference(FlowMatchingTTSInference):
             prefer_ema=prefer_ema,
             max_reference_seconds=max_reference_seconds,
             use_language_conditioning=use_language_conditioning,
+            use_duration_predictor=use_duration_predictor,
             supported_languages=supported_languages,
             text_model_size=text_model_size,
             text_num_heads=text_num_heads,
@@ -266,8 +268,13 @@ class RealtimeTTSInference(FlowMatchingTTSInference):
         )
         timings["conditioning"] = time.perf_counter() - conditioning_started_at
 
-        estimated_duration = self.estimate_duration(text, duration)
-        num_frames = int(estimated_duration * self.frame_rate)
+        estimated_duration, num_frames = self._resolve_duration_shape(
+            text,
+            duration,
+            conditioning_ids,
+            language_ids,
+            resolved_speaker,
+        )
         latent_shape = (1, self.latent_size, num_frames)
 
         effective_cfg = self._effective_cfg(

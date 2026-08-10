@@ -6,6 +6,7 @@ import torch
 
 from vyvotts.training_utils import (
     freeze_layers,
+    resolve_duration_training_options,
     resolve_language_training_options,
     resolve_reference_language_training_options,
     resolve_speaker_training_options,
@@ -82,6 +83,48 @@ class FreezeLayersTest(unittest.TestCase):
             ),
             (True, True, 8),
         )
+
+    def test_duration_head_must_be_trained_and_explicitly_initialized(self):
+        with self.assertRaisesRegex(ValueError, "positive duration_loss_weight"):
+            resolve_duration_training_options(
+                {"use_duration_predictor": True},
+                use_speaker_conditioning=False,
+            )
+        with self.assertRaisesRegex(ValueError, "pretrained_checkpoint"):
+            resolve_duration_training_options(
+                {
+                    "use_duration_predictor": True,
+                    "initialize_duration_predictor": True,
+                    "duration_loss_weight": 0.1,
+                },
+                use_speaker_conditioning=False,
+            )
+
+        options = resolve_duration_training_options(
+            {
+                "use_duration_predictor": True,
+                "initialize_duration_predictor": True,
+                "duration_predictor_hidden_size": 64,
+                "duration_predictor_num_layers": 3,
+                "duration_loss_weight": 0.2,
+            },
+            use_speaker_conditioning=False,
+            pretrained_checkpoint="legacy.bin",
+        )
+        self.assertTrue(options.enabled)
+        self.assertTrue(options.initialize)
+        self.assertEqual((options.hidden_size, options.num_layers), (64, 3))
+
+    def test_speaker_duration_requires_speaker_conditioning(self):
+        with self.assertRaisesRegex(ValueError, "both duration and speaker"):
+            resolve_duration_training_options(
+                {
+                    "use_duration_predictor": True,
+                    "duration_predictor_use_speaker": True,
+                    "duration_loss_weight": 0.1,
+                },
+                use_speaker_conditioning=False,
+            )
 
     def test_speaker_training_requires_valid_references_in_every_row(self):
         rows = [

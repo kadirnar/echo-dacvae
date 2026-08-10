@@ -1,11 +1,11 @@
-# Vyvo Turbo Goals
+# Echo DACVAE Goals
 
 Last reviewed: 2026-08-10
 
 ## North-Star Outcome
 
 Given text in any declared supported language and an optional speaker reference in the same or a
-different language, Vyvo Turbo should synthesize intelligible target-language speech while
+different language, Echo DACVAE should synthesize intelligible target-language speech while
 preserving the requested speaker identity. Existing single-language and no-reference workflows
 must continue to work. The project should support scratch training from DACVAE latents on one or
 many GPUs and ultimately serve at least 50 concurrent streaming users from one named GPU with
@@ -115,28 +115,48 @@ Remaining acceptance criteria:
 - Preserve quality with held-out intelligibility and speaker-similarity evaluation for the chosen
   streaming block/receptive-field design.
 
+## G7 — EchoDiT v2 Learned Duration (completed for software contracts)
+
+Evidence:
+
+- EchoDiT v2 optionally predicts non-negative per-token DACVAE frame contributions, sums only valid
+  text tokens, and trains the resulting `log1p(frame_count)` with a weighted Huber objective.
+- The head consumes the target-language-conditioned text state and can optionally consume speaker
+  state without accepting or deriving a reference-language ID; source and target roles stay
+  independent.
+- Scratch and fine-tuning configurations, DDP-safe model forward, inference, real-time inference,
+  and batch inference carry the duration architecture. An explicit inference duration still wins.
+- Checkpoints store and validate the EchoDiT architecture version, duration version, hidden width,
+  layer count, speaker dependency, core tensor shapes, and residual-block layout. Legacy,
+  incomplete, or mismatched checkpoints fail closed, and adding a new head requires an explicit
+  initialization option plus a positive training loss.
+- Deterministic CPU tests cover padding isolation, target-language conditioning, optional speaker
+  conditioning, frame targets, strict loading, capability gates, and explicit-duration override.
+
+This status establishes trainable infrastructure, not learned quality. No existing checkpoint has
+become learned-duration, multilingual, speaker-conditioned, or cross-lingual. A newly trained v2
+checkpoint still needs held-out duration error, truncation, intelligibility, and speaker-quality
+evaluation by target/reference language pair.
+
 ## Current Cycle
 
-- Cycle 4 hypothesis: comparing the implemented continuous-latent global-flow architecture with
-  current official TTS implementations will expose correctness fixes that are safe for existing
-  weights and distinguish them from experiments that require a newly trained checkpoint.
-- Baseline: 30 focused training, collation, DACVAE-loading, and speaker-conditioning tests pass.
-  Stratified timestep sampling applies a logit transform to uniform CDF values, which reduces to a
-  uniform distribution at the default parameters instead of a logit-normal distribution. The loss
-  masks padded latent frames only after inference through EchoDiT, so valid queries can attend to
-  padded noisy keys. Output length is a character-rate heuristic, DACVAE encoding samples the VAE
-  posterior, and the bundled 128-dimensional codec produces about 86 latent frames per second.
-- Result: stratified sampling now uses the inverse normal CDF, and target latent masks
-  propagate from the collator through the flow loss into every EchoDiT joint-attention block. Five
-  deterministic regression areas cover the sampler, argument validation, mask propagation,
-  padded-key isolation, and invalid mask shapes. The all-valid inference path retains its
-  mask-free fused attention behavior and no parameter names or shapes changed. The cycle closes
-  with 142 passing tests, two optional Cache-DiT skips, clean Ruff lint/format checks, a successful
-  editable development install, and verified source/wheel builds.
-- Stop condition: learned duration/alignment, deterministic codec encoding, a lower-rate/lower-width
-  codec, and blockwise streaming all alter the training distribution or checkpoint architecture.
-  They must be introduced as versioned experiments and evaluated with newly trained weights, not
-  presented as capabilities of the existing checkpoint.
+- Cycle 5 hypothesis: a versioned, token-sum duration head can replace script-fragile character
+  heuristics for newly trained weights without changing legacy model shapes or capability claims.
+- Baseline: 38 focused checkpoint, configuration, flow-loss, multilingual-conditioning, and
+  voice-cloning tests pass on the clean `codex/echodit-v2` branch. Legacy inference uses the bounded
+  character heuristic, and checkpoints have no duration architecture contract.
+- Result: EchoDiT v2 adds an opt-in token-contribution duration head, joint frame-count objective,
+  strict checkpoint detection/loading, and automatic learned duration across standard, real-time,
+  and batch inference. Target-language text state and optional reference-speaker state remain
+  separate. Complete verification passes on Python 3.12: 155 tests pass, the two network/GPU-free
+  Cache-DiT integration tests skip because the optional turbo extra is not installed, Ruff lint and
+  format checks are clean, editable `.[dev]` installation succeeds, and both source and wheel
+  distributions build with the new module/configuration included. No physical CUDA, multi-GPU,
+  acoustic-quality, streaming, or concurrent-load run was available in this environment.
+- Stop condition: the software contract is complete, but claiming improved duration, multilingual
+  quality, streaming, 50-client capacity, or sub-100 ms TTFA requires newly trained weights and
+  named-hardware evaluation. Blockwise/causal streaming and codec changes remain separate,
+  checkpoint-breaking experiments requiring human direction and resources.
 
 ## Research Log
 
@@ -155,8 +175,10 @@ Remaining acceptance criteria:
 | 2026-08-10 | Does the bundled waveform codec produce deterministic training targets? | [Meta DACVAE repository](https://github.com/facebookresearch/dacvae) | No. The official continuous VAE path samples `mean + noise * std`; the bundled source retains that behavior. Posterior-mean encoding is a useful experiment, but changing it silently would alter both target and reference distributions for checkpoints trained on samples. | Risk recorded; explicit codec-encoding metadata needed before adoption |
 | 2026-08-10 | How does the closest current Echo-style implementation handle duration, codec latents, and padding? | [Irodori-TTS repository](https://github.com/Aratako/Irodori-TTS) | The current implementation uses a 32-dimensional codec, deterministic posterior-mean encoding, an integrated duration predictor, inverse-normal-CDF timestep stratification, and the target latent mask inside joint attention. Adopt the two checkpoint-compatible correctness fixes; treat the other choices as new-training experiments. | Sampler and attention masking implemented and regression tested |
 | 2026-08-10 | Is codec reconstruction quality alone enough to choose a TTS latent space? | [LongCat-AudioDiT](https://arxiv.org/abs/2603.29339) | No. Its ablations report that the best reconstruction codec was not the best downstream TTS interface, and favor a smaller, lower-rate VAE latent in that system. Benchmark Vyvo's 128-dimensional, approximately 86-Hz representation against smaller/lower-rate alternatives instead of assuming codec fidelity transfers to TTS quality. | Versioned codec ablation pending |
-| 2026-08-10 | What handles alignment and output length in a strong non-autoregressive flow model? | [F5-TTS](https://arxiv.org/abs/2410.06885) | F5-TTS pads text to the speech sequence and refines it with a ConvNeXt text module; its published system is trained for the alignment behavior. Vyvo currently has neither learned duration nor an equivalent alignment mechanism, so the character-rate duration heuristic is a multilingual quality risk. | Learned duration/alignment experiment pending |
+| 2026-08-10 | What handles alignment and output length in a strong non-autoregressive flow model? | [F5-TTS](https://arxiv.org/abs/2410.06885) | F5-TTS pads text to the speech sequence and refines it with a ConvNeXt text module; its published system is trained for the alignment behavior. EchoDiT v2 now has total-frame prediction, but not an equivalent learned text/speech alignment mechanism. | Total-duration infrastructure implemented; alignment experiment pending |
 | 2026-08-10 | What architectural work appears in systems that emit audio incrementally? | [CosyVoice 2](https://arxiv.org/abs/2412.10117) and [Qwen3-TTS](https://arxiv.org/abs/2601.15621) | Current streaming systems use causal/chunk-aware generation and a causal or streaming codec/tokenizer path. This supports the existing stop condition: a globally bidirectional ODE followed by whole-utterance DACVAE decode cannot meet the first-playable-packet criterion through serving changes alone. | New blockwise/causal checkpoint design pending |
+| 2026-08-10 | What duration architecture is supported by the closest current DACVAE/flow implementation? | [Irodori-TTS parameter guide](https://github.com/Aratako/Irodori-TTS/blob/main/docs/parameters.md) | Its v3 duration path regresses `log1p(num_frames)` with Huber loss, and its current ablation-selected design sums non-negative per-token frame contributions with optional speaker conditioning. Adopt the token-sum inductive bias as opt-in EchoDiT v2 state, while keeping legacy weights on the heuristic. | Implemented and deterministically tested; acoustic evaluation pending |
+| 2026-08-10 | Is a duration head the only valid flow-TTS alignment design? | [F5-TTS](https://arxiv.org/abs/2410.06885) and [E2 TTS](https://arxiv.org/abs/2406.18009) | No. Both train alignment-free/filler-token flow systems without a separate duration model. Echo DACVAE retains its existing global-flow body and adds only total-frame prediction in this bounded cycle; it does not claim F5/E2-style learned alignment. | Alternative alignment architecture remains a separate experiment |
 
 ## Decision Log
 
@@ -175,7 +197,8 @@ Remaining acceptance criteria:
 | 2026-08-10 | Mask padded target latents inside joint attention | Loss-only masking does not stop valid queries from attending to padded noise; the change adds no weights and preserves the all-valid inference path | A model adopts a different packed-sequence attention design |
 | 2026-08-10 | Correct stratified logit-normal sampling with the inverse normal CDF | The previous logit/sigmoid transform produced the wrong default distribution; the corrected method matches the intended objective and the closest current implementation | A different timestep distribution is selected by experiment |
 | 2026-08-10 | Keep sampled DACVAE encoding as the compatibility default for now | Posterior-mean encoding changes the learned target/reference distribution and is not described by current checkpoint metadata | A versioned codec-encoding contract and controlled scratch-training comparison are ready |
-| 2026-08-10 | Add learned duration/alignment only in a new checkpoint architecture | Character-count duration is weak across scripts, but a predictor adds trained state and cannot be retrofitted truthfully into legacy weights | A versioned model revision and multilingual duration evaluation are approved |
+| 2026-08-10 | Add learned duration/alignment only in a new checkpoint architecture | Character-count duration is weak across scripts, but a predictor adds trained state and cannot be retrofitted truthfully into legacy weights | Revisit after multilingual v2 duration evaluation or before adding learned alignment |
+| 2026-08-10 | Use token-sum EchoDiT v2 duration state and fail closed on metadata | Token contributions expose text-length structure directly; explicit architecture/tensor validation prevents config-only capability claims | A trained multilingual v2 checkpoint is evaluated and a different duration design wins |
 
 ## Risks and Open Questions
 
@@ -193,9 +216,10 @@ Remaining acceptance criteria:
   not be introduced as an inference-only compatibility shim.
 - Existing RTX timing tables are single-request measurements, not evidence for 50 concurrent
   users or sub-100 ms first audio. No serving SLA is currently demonstrated.
-- Output duration is estimated from Unicode character count and a fixed characters-per-second
-  rate. It is not learned from audio/text alignment and is especially fragile across writing
-  systems, speaking rates, and code-switched text.
+- Legacy output duration is estimated from Unicode character count and a fixed
+  characters-per-second rate. EchoDiT v2 provides trainable duration infrastructure, but no v2
+  checkpoint has yet been trained or evaluated across writing systems, speaking rates, and
+  code-switched text.
 - The bundled codec uses 128-dimensional stochastic latents at roughly 86 frames per second. That
   long continuous sequence raises global attention and ODE cost; reconstruction quality alone does
   not establish that it is the best TTS representation.

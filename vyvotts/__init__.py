@@ -15,6 +15,7 @@ _LAZY_EXPORTS = {
     "DACVAE": ("vyvotts.dacvae", "DACVAE"),
     "DACVAE_BACKENDS": ("vyvotts.dacvae", "DACVAE_BACKENDS"),
     "EchoDiT": ("vyvotts.models", "EchoDiT"),
+    "EchoDurationPredictor": ("vyvotts.models", "EchoDurationPredictor"),
     "FlowMatchingDataCollator": ("vyvotts.dataset.data_collator", "FlowMatchingDataCollator"),
     "FlowMatchingEchoDiT": ("vyvotts.models", "FlowMatchingEchoDiT"),
     "FlowMatchingLoss": ("vyvotts.losses", "FlowMatchingLoss"),
@@ -26,6 +27,10 @@ _LAZY_EXPORTS = {
     ),
     "Language": ("vyvotts.languages", "Language"),
     "LanguagePair": ("vyvotts.languages", "LanguagePair"),
+    "LearnedDurationUnsupportedError": (
+        "vyvotts.inference",
+        "LearnedDurationUnsupportedError",
+    ),
     "MultilingualUnsupportedError": (
         "vyvotts.languages",
         "MultilingualUnsupportedError",

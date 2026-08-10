@@ -22,6 +22,17 @@ class RecordingVelocityModel(torch.nn.Module):
         return torch.zeros_like(kwargs["latents"])
 
 
+class RecordingDurationModel(RecordingVelocityModel):
+    def __init__(self, duration_prediction):
+        super().__init__()
+        self.duration_prediction = duration_prediction
+
+    def forward(self, **kwargs):
+        self.kwargs = kwargs
+        velocity = torch.zeros_like(kwargs["latents"])
+        return velocity, self.duration_prediction.to(velocity.device)
+
+
 class StratifiedLogitNormalTest(unittest.TestCase):
     def test_maps_stratified_probabilities_through_inverse_normal_cdf(self):
         draws = torch.tensor([0.25, 0.5, 0.75, 0.125])
@@ -84,6 +95,59 @@ class LatentMaskTest(unittest.TestCase):
                 latent_mask=torch.ones(1, 2, dtype=torch.bool),
             )
 
+
+class DurationObjectiveTest(unittest.TestCase):
+    def test_uses_valid_latent_frames_as_log_duration_target(self):
+        latent_mask = torch.tensor(
+            [
+                [True, True, False, False],
+                [True, True, True, True],
+            ]
+        )
+        exact_prediction = torch.log1p(torch.tensor([2.0, 4.0]))
+        model = RecordingDurationModel(exact_prediction)
+        objective = FlowMatchingLoss(
+            timestep_distribution="uniform",
+            duration_loss_weight=0.5,
+        )
+
+        torch.manual_seed(11)
+        exact_loss = objective(
+            model=model,
+            latents=torch.ones(2, 2, 4),
+            conditioning_ids=torch.ones(2, 2, dtype=torch.long),
+            latent_mask=latent_mask,
+        )
+        torch.manual_seed(11)
+        flow_only_loss = FlowMatchingLoss(timestep_distribution="uniform")(
+            model=RecordingVelocityModel(),
+            latents=torch.ones(2, 2, 4),
+            conditioning_ids=torch.ones(2, 2, dtype=torch.long),
+            latent_mask=latent_mask,
+        )
+
+        torch.testing.assert_close(exact_loss, flow_only_loss)
+        self.assertTrue(model.kwargs["return_duration_prediction"])
+
+    def test_requires_versioned_model_output_when_duration_loss_is_enabled(self):
+        with self.assertRaisesRegex(RuntimeError, "EchoDiT v2"):
+            FlowMatchingLoss(
+                timestep_distribution="uniform",
+                duration_loss_weight=0.1,
+            )(
+                model=RecordingVelocityModel(),
+                latents=torch.ones(1, 2, 3),
+                conditioning_ids=torch.ones(1, 2, dtype=torch.long),
+            )
+
+    def test_rejects_invalid_duration_objective_settings(self):
+        with self.assertRaisesRegex(ValueError, "non-negative"):
+            FlowMatchingLoss(duration_loss_weight=-0.1)
+        with self.assertRaisesRegex(ValueError, "positive"):
+            FlowMatchingLoss(duration_huber_delta=0.0)
+
+
+class LatentAttentionTest(unittest.TestCase):
     def test_joint_attention_ignores_masked_latent_keys(self):
         torch.manual_seed(7)
         attention = JointAttention(

@@ -19,6 +19,11 @@ from vyvotts.voice import (
 )
 
 from .dit import EchoDiT
+from .duration import (
+    DURATION_PREDICTOR_VERSION,
+    ECHODIT_ARCHITECTURE_VERSION,
+    EchoDurationPredictor,
+)
 
 
 @dataclass(frozen=True)
@@ -92,6 +97,10 @@ class FlowMatchingEchoDiT(nn.Module):
         use_language_conditioning: bool = False,
         supported_languages: tuple[str, ...] | list[str] | None = None,
         supported_reference_languages: tuple[str, ...] | list[str] | None = None,
+        use_duration_predictor: bool = False,
+        duration_predictor_hidden_size: int = 256,
+        duration_predictor_num_layers: int = 2,
+        duration_predictor_use_speaker: bool = False,
     ):
         super().__init__()
 
@@ -102,6 +111,14 @@ class FlowMatchingEchoDiT(nn.Module):
         self.use_speaker_conditioning = use_speaker_conditioning
         self.speaker_patch_size = speaker_patch_size
         self.use_language_conditioning = use_language_conditioning
+        self.use_duration_predictor = use_duration_predictor
+        self.duration_predictor_use_speaker = duration_predictor_use_speaker
+        if duration_predictor_use_speaker and not use_duration_predictor:
+            raise ValueError("duration_predictor_use_speaker requires use_duration_predictor=True.")
+        if duration_predictor_use_speaker and not use_speaker_conditioning:
+            raise ValueError(
+                "Speaker-conditioned duration prediction requires speaker conditioning."
+            )
         self.supported_languages = (
             normalize_languages(supported_languages) if use_language_conditioning else ()
         )
@@ -139,6 +156,33 @@ class FlowMatchingEchoDiT(nn.Module):
             adaln_rank=adaln_rank,
             num_languages=LANGUAGE_COUNT if use_language_conditioning else 0,
         )
+        if use_duration_predictor:
+            self.duration_predictor = EchoDurationPredictor(
+                text_size=text_model_size,
+                hidden_size=duration_predictor_hidden_size,
+                num_layers=duration_predictor_num_layers,
+                speaker_size=(speaker_model_size if duration_predictor_use_speaker else None),
+            )
+            self.register_buffer(
+                "echodit_architecture_version",
+                torch.tensor(ECHODIT_ARCHITECTURE_VERSION, dtype=torch.int32),
+            )
+            self.register_buffer(
+                "duration_predictor_version",
+                torch.tensor(DURATION_PREDICTOR_VERSION, dtype=torch.int32),
+            )
+            self.register_buffer(
+                "duration_predictor_hidden_size_metadata",
+                torch.tensor(duration_predictor_hidden_size, dtype=torch.int32),
+            )
+            self.register_buffer(
+                "duration_predictor_num_layers_metadata",
+                torch.tensor(duration_predictor_num_layers, dtype=torch.int32),
+            )
+            self.register_buffer(
+                "duration_predictor_uses_speaker_metadata",
+                torch.tensor(int(duration_predictor_use_speaker), dtype=torch.int32),
+            )
 
         # Null embeddings for unconditional generation (CFG)
         self.register_buffer("null_text_embed", torch.zeros(1, 1, text_model_size))
@@ -261,6 +305,33 @@ class FlowMatchingEchoDiT(nn.Module):
                 language_ids,
             )
 
+        speaker_latent, speaker_attention_mask = self._prepare_speaker_inputs(
+            speaker_latent,
+            speaker_mask,
+            batch_size=batch_size,
+            device=device,
+        )
+        kv_cache_speaker = self.dit.get_kv_cache_speaker(
+            speaker_latent,
+            speaker_attention_mask,
+        )
+
+        return PreparedConditioning(
+            text_mask=text_mask,
+            speaker_mask=speaker_attention_mask,
+            kv_cache_text=kv_cache_text,
+            kv_cache_speaker=kv_cache_speaker,
+        )
+
+    def _prepare_speaker_inputs(
+        self,
+        speaker_latent: torch.Tensor | None,
+        speaker_mask: torch.Tensor | None,
+        *,
+        batch_size: int,
+        device: torch.device,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """Validate speaker inputs and reduce frame masks to encoder patches."""
         if self.use_speaker_conditioning and speaker_latent is not None:
             if speaker_latent.shape[2] % self.dit.speaker_patch_size:
                 raise ValueError(
@@ -290,33 +361,65 @@ class FlowMatchingEchoDiT(nn.Module):
                     raise ValueError(
                         "speaker_mask length must match the speaker frame or patch count"
                     )
-            kv_cache_speaker = self.dit.get_kv_cache_speaker(
-                speaker_latent,
-                speaker_attention_mask,
-            )
-        else:
-            null_speaker = (
-                self.null_speaker_embed.expand(batch_size, -1, -1)
-                if self.use_speaker_conditioning
-                else torch.zeros(
-                    batch_size,
-                    self.latent_size,
-                    self.speaker_patch_size,
-                    device=device,
-                )
-            )
-            speaker_attention_mask = None
-            kv_cache_speaker = self.dit.get_kv_cache_speaker(
-                null_speaker,
-                speaker_attention_mask,
-            )
+            return speaker_latent, speaker_attention_mask
 
-        return PreparedConditioning(
-            text_mask=text_mask,
-            speaker_mask=speaker_attention_mask,
-            kv_cache_text=kv_cache_text,
-            kv_cache_speaker=kv_cache_speaker,
+        null_speaker = (
+            self.null_speaker_embed.expand(batch_size, -1, -1)
+            if self.use_speaker_conditioning
+            else torch.zeros(
+                batch_size,
+                self.latent_size,
+                self.speaker_patch_size,
+                device=device,
+            )
         )
+        return null_speaker, None
+
+    def predict_log_duration(
+        self,
+        conditioning_ids: torch.Tensor,
+        attention_mask: torch.Tensor | None = None,
+        speaker_latent: torch.Tensor | None = None,
+        speaker_mask: torch.Tensor | None = None,
+        language_ids: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Predict ``log1p`` DACVAE frame count with a trained EchoDiT v2 head."""
+        if not getattr(self, "use_duration_predictor", False):
+            raise RuntimeError(
+                "Learned duration requires a versioned EchoDiT v2 duration checkpoint."
+            )
+        batch_size = conditioning_ids.shape[0]
+        device = conditioning_ids.device
+        text_mask = attention_mask.bool() if attention_mask is not None else None
+        language_ids = self._prepare_language_ids(
+            language_ids,
+            batch_size=batch_size,
+            device=device,
+        )
+        text_state = self.dit.encode_text(conditioning_ids, text_mask, language_ids)
+
+        speaker_state = None
+        speaker_attention_mask = None
+        if self.duration_predictor_use_speaker:
+            speaker_latent, speaker_attention_mask = self._prepare_speaker_inputs(
+                speaker_latent,
+                speaker_mask,
+                batch_size=batch_size,
+                device=device,
+            )
+            speaker_state = self.dit.encode_speaker(speaker_latent, speaker_attention_mask)
+
+        return self.duration_predictor(
+            text_state,
+            text_mask,
+            speaker_state,
+            speaker_attention_mask,
+        )
+
+    def predict_duration_frames(self, *args, **kwargs) -> torch.Tensor:
+        """Predict a positive integral DACVAE frame count for each request."""
+        log_frames = self.predict_log_duration(*args, **kwargs)
+        return torch.expm1(log_frames.float()).round().clamp(min=1).to(dtype=torch.long)
 
     def forward_prepared(
         self,
@@ -496,7 +599,8 @@ class FlowMatchingEchoDiT(nn.Module):
         speaker_mask: torch.Tensor | None = None,  # [B, T_speaker] or [B, L_speaker]
         language_ids: torch.Tensor | None = None,  # [B] target-language IDs
         latent_mask: torch.Tensor | None = None,  # [B, T]
-    ) -> torch.Tensor:
+        return_duration_prediction: bool = False,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         """
         Forward pass for training.
 
@@ -510,12 +614,24 @@ class FlowMatchingEchoDiT(nn.Module):
             speaker_mask: Valid speaker frames or patches (optional)
             language_ids: Stable target-language IDs (optional for legacy English)
             latent_mask: Valid target-latent positions for padded training batches
+            return_duration_prediction: Return the v2 log-frame prediction for joint training
 
         Returns:
-            Predicted velocity [B, latent_size, T]
+            Predicted velocity, optionally paired with predicted log-frame count
         """
         B = latents.shape[0]
         device = latents.device
+
+        duration_prediction = None
+        if return_duration_prediction:
+            # Predict from the complete condition, before classifier-free dropout.
+            duration_prediction = self.predict_log_duration(
+                conditioning_ids,
+                attention_mask,
+                speaker_latent,
+                speaker_mask,
+                language_ids,
+            )
 
         # ``None`` means every token is valid. Keeping that sentinel avoids
         # materializing an all-True CUDA mask in every transformer block.
@@ -565,7 +681,10 @@ class FlowMatchingEchoDiT(nn.Module):
             speaker_mask,
             language_ids,
         )
-        return self.forward_prepared(latents, timesteps, conditioning, latent_mask)
+        velocity = self.forward_prepared(latents, timesteps, conditioning, latent_mask)
+        if duration_prediction is not None:
+            return velocity, duration_prediction
+        return velocity
 
     def forward_with_cfg(
         self,
@@ -807,12 +926,18 @@ class FlowMatchingEchoDiT(nn.Module):
         dit = sum(p.numel() for p in self.dit.parameters())
         text_encoder = sum(p.numel() for p in self.dit.text_encoder.parameters())
         speaker_encoder = sum(p.numel() for p in self.dit.speaker_encoder.parameters())
+        duration_predictor = (
+            sum(p.numel() for p in self.duration_predictor.parameters())
+            if self.use_duration_predictor
+            else 0
+        )
 
         return {
             "total": total,
             "dit": dit,
             "text_encoder": text_encoder,
             "speaker_encoder": speaker_encoder,
+            "duration_predictor": duration_predictor,
             "dit_blocks": dit - text_encoder - speaker_encoder,
         }
 
@@ -855,6 +980,10 @@ def create_flow_matching_echodit(
     use_language_conditioning: bool = False,
     supported_languages: tuple[str, ...] | list[str] | None = None,
     supported_reference_languages: tuple[str, ...] | list[str] | None = None,
+    use_duration_predictor: bool = False,
+    duration_predictor_hidden_size: int = 256,
+    duration_predictor_num_layers: int = 2,
+    duration_predictor_use_speaker: bool = False,
     **kwargs,
 ) -> FlowMatchingEchoDiT:
     """
@@ -874,6 +1003,7 @@ def create_flow_matching_echodit(
         use_language_conditioning: Enable a learned target-language embedding
         supported_languages: Canonical codes or aliases represented by training data
         supported_reference_languages: Languages represented by speaker-reference audio
+        use_duration_predictor: Add a versioned learned DACVAE frame-count head
         **kwargs: Additional arguments
 
     Returns:
@@ -893,6 +1023,10 @@ def create_flow_matching_echodit(
         use_language_conditioning=use_language_conditioning,
         supported_languages=supported_languages,
         supported_reference_languages=supported_reference_languages,
+        use_duration_predictor=use_duration_predictor,
+        duration_predictor_hidden_size=duration_predictor_hidden_size,
+        duration_predictor_num_layers=duration_predictor_num_layers,
+        duration_predictor_use_speaker=duration_predictor_use_speaker,
         **kwargs,
     )
 

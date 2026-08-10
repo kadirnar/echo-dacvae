@@ -1,6 +1,6 @@
-# Vyvo Turbo
+# Echo DACVAE
 
-![Vyvo Turbo neural speech synthesis](docs/assets/vyvo-turbo-hero.png)
+![Echo DACVAE neural speech synthesis](docs/assets/vyvo-turbo-hero.png)
 
 Fast experimental text-to-speech generation with EchoDiT, flow matching, and
 DACVAE. The default `Vyvo/echo-ft` checkpoint is English-only and does not
@@ -17,8 +17,8 @@ not yet claim 50 concurrent users or sub-100 ms first audio on one GPU.
 Requires Python 3.10+, PyTorch, and an NVIDIA CUDA GPU for the fast path.
 
 ```bash
-git clone https://github.com/Vyvo-Labs/Vyvo-Turbo.git
-cd Vyvo-Turbo
+git clone https://github.com/kadirnar/echo-dacvae.git
+cd echo-dacvae
 python -m pip install -e ".[fast-dacvae]"
 ```
 
@@ -108,8 +108,17 @@ remain supported by specifying every architecture field explicitly.
 The current model predicts the complete utterance as 128-dimensional continuous
 DACVAE latents with global bidirectional attention. The official DACVAE default
 uses a 44.1 kHz sample rate and a 512-sample hop (about 86 latent frames per
-second), and its encoder samples from the VAE posterior. Output length is
-currently estimated from character count unless the caller supplies a duration.
+second), and its encoder samples from the VAE posterior. Legacy checkpoints use
+the bounded character-count heuristic unless the caller supplies a duration.
+
+EchoDiT v2 adds an optional token-sum duration head. It predicts a non-negative
+frame contribution for every valid encoded text token, optionally conditions
+those contributions on the speaker state, and trains against
+`log1p(valid_DACVAE_frames)` with Huber loss. At inference, a strictly versioned
+v2 checkpoint uses the learned frame count automatically; an explicit
+`duration=` still wins. The target-language embedding is part of the encoded
+text state, while reference audio remains an independent optional speaker
+input. No released or legacy weight gains this behavior from the library update.
 
 These are training-design choices, not just inference settings. Current systems
 provide useful experiment directions: [Irodori-TTS](https://github.com/Aratako/Irodori-TTS)
@@ -119,13 +128,13 @@ reconstruction quality alone does not select the best downstream TTS latent;
 [F5-TTS](https://arxiv.org/abs/2410.06885) trains an explicit text/speech
 alignment path; and streaming systems such as
 [CosyVoice 2](https://arxiv.org/abs/2412.10117) use causal or chunk-aware
-generation. Vyvo should compare those choices with newly trained, versioned
+generation. Echo DACVAE should compare those choices with newly trained, versioned
 checkpoints. Existing weights must retain their original codec distribution,
 duration behavior, and non-streaming capability declaration.
 
 ## Multilingual checkpoints
 
-Vyvo Turbo now has a stable language registry and carries language IDs through
+Echo DACVAE has a stable language registry and carries language IDs through
 dataset preparation, collation, training, checkpoint loading, CFG, inference,
 benchmarking, and transcript evaluation. A checkpoint must actually be trained
 with `use_language_conditioning: true`; passing a language code cannot make the
@@ -201,13 +210,21 @@ use_language_conditioning: true
 supported_languages: [en, es, tr]
 use_speaker_conditioning: true
 supported_reference_languages: [en, es, tr]
+
+# EchoDiT v2 state must be learned by this run.
+use_duration_predictor: true
+duration_predictor_hidden_size: 256
+duration_predictor_num_layers: 2
+duration_predictor_use_speaker: true
+duration_loss_weight: 0.1
+duration_huber_delta: 1.0
 ```
 
 If explicit architecture fields appear beside `model_preset`, they must match
 it exactly. This prevents a run from being labeled `small` while saving
 different checkpoint shapes.
 
-Vyvo Turbo remains a Python library, so create a small launch file rather than
+Echo DACVAE remains a Python library, so create a small launch file rather than
 using a package CLI:
 
 ```python
@@ -329,16 +346,21 @@ need to be measured for every trained checkpoint and language pair.
 | Versioned target-language conditioning only | Declared target languages, no voice cloning |
 | Language + speaker, no reference-language metadata | Same-language cloning only |
 | Language + speaker + reference-language metadata | Declared target/reference pairs only |
+| EchoDiT v2 duration tensors + complete version metadata | Automatic learned frame count |
 
 Partial, unversioned, shape-inconsistent, or semantically mismatched metadata is
-rejected. Loading options cannot disable capabilities present in a checkpoint
-or relabel same-shaped language embeddings with a different language set.
+rejected. Loading options cannot disable capabilities present in a checkpoint,
+relabel same-shaped language embeddings with a different language set, or make
+a legacy checkpoint claim learned duration. To add a new duration head during
+fine-tuning, set `initialize_duration_predictor: true` and keep a positive
+`duration_loss_weight`; the loader then permits exactly the new v2 tensors and
+no other missing state.
 
 ### Evaluation and benchmarking
 
 For reproducible evaluation, `vyvotts.quality.cross_lingual_quality_report`
 combines target-language WER/CER with cosine similarity from fixed external
-speaker-verification embeddings. Record both model identities. Vyvo Turbo does
+speaker-verification embeddings. Record both model identities. Echo DACVAE does
 not label its internal conditioning latents as an independent verification
 score and does not provide unmeasured global pass/fail thresholds.
 
@@ -405,7 +427,7 @@ policy; it is not established by the current RTX single-request tables.
   legacy checkpoints are intentionally treated as English-only, and source
   reference coverage is never inferred from a speaker encoder.
 - Private Hugging Face models require `HF_TOKEN` or `hf auth login`.
-- Vyvo Turbo provides a Python API only; it has no CLI commands.
+- Echo DACVAE provides a Python API only; it has no CLI commands.
 
 ## Development
 

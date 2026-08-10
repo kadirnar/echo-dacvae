@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+
 import torch
 import torch.nn as nn
 
@@ -12,6 +14,19 @@ from vyvotts.languages import (
     normalize_language,
     normalize_languages,
 )
+
+
+@dataclass(frozen=True)
+class DurationTrainingOptions:
+    """Validated EchoDiT v2 duration architecture and objective settings."""
+
+    enabled: bool
+    initialize: bool
+    hidden_size: int
+    num_layers: int
+    uses_speaker: bool
+    loss_weight: float
+    huber_delta: float
 
 
 def resolve_speaker_training_options(
@@ -111,6 +126,49 @@ def resolve_reference_language_training_options(
     if initialize_capability and not pretrained_checkpoint:
         raise ValueError("initialize_cross_lingual_capability requires a pretrained_checkpoint.")
     return supported_languages, initialize_capability
+
+
+def resolve_duration_training_options(
+    config: dict,
+    *,
+    use_speaker_conditioning: bool,
+    pretrained_checkpoint: str | None = None,
+) -> DurationTrainingOptions:
+    """Fail closed when a duration head could be saved without being trained."""
+    enabled = bool(config.get("use_duration_predictor", False))
+    initialize = bool(config.get("initialize_duration_predictor", False))
+    hidden_size = int(config.get("duration_predictor_hidden_size", 256))
+    num_layers = int(config.get("duration_predictor_num_layers", 2))
+    uses_speaker = bool(config.get("duration_predictor_use_speaker", False))
+    loss_weight = float(config.get("duration_loss_weight", 0.0))
+    huber_delta = float(config.get("duration_huber_delta", 1.0))
+
+    if hidden_size <= 0 or num_layers <= 0:
+        raise ValueError("Duration predictor hidden size and layer count must be positive.")
+    if huber_delta <= 0:
+        raise ValueError("duration_huber_delta must be positive.")
+    if initialize and not enabled:
+        raise ValueError("initialize_duration_predictor requires use_duration_predictor: true")
+    if initialize and not pretrained_checkpoint:
+        raise ValueError("initialize_duration_predictor requires a pretrained_checkpoint.")
+    if uses_speaker and not (enabled and use_speaker_conditioning):
+        raise ValueError(
+            "duration_predictor_use_speaker requires both duration and speaker conditioning."
+        )
+    if enabled and loss_weight <= 0:
+        raise ValueError("A learned duration checkpoint requires a positive duration_loss_weight.")
+    if not enabled and loss_weight != 0:
+        raise ValueError("duration_loss_weight must be zero when use_duration_predictor is false.")
+
+    return DurationTrainingOptions(
+        enabled=enabled,
+        initialize=initialize,
+        hidden_size=hidden_size,
+        num_layers=num_layers,
+        uses_speaker=uses_speaker,
+        loss_weight=loss_weight,
+        huber_delta=huber_delta,
+    )
 
 
 def _dit_block_index(parameter_name: str) -> int | None:
@@ -298,8 +356,10 @@ def validate_tts_dataset(
 
 
 __all__ = [
+    "DurationTrainingOptions",
     "freeze_layers",
     "resolve_language_training_options",
+    "resolve_duration_training_options",
     "resolve_reference_language_training_options",
     "resolve_speaker_training_options",
     "validate_tts_dataset",

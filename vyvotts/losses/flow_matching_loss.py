@@ -101,6 +101,8 @@ class FlowMatchingLoss(nn.Module):
         logit_normal_loc: Mean for logit-normal distribution
         logit_normal_scale: Scale for logit-normal distribution
         num_strata: Number of strata for stratified sampling
+        duration_loss_weight: Weight for EchoDiT v2 log-frame Huber loss; zero disables it
+        duration_huber_delta: Huber transition point for log-frame regression
     """
 
     def __init__(
@@ -111,14 +113,22 @@ class FlowMatchingLoss(nn.Module):
         logit_normal_loc: float = 0.0,
         logit_normal_scale: float = 1.0,
         num_strata: int = 10,
+        duration_loss_weight: float = 0.0,
+        duration_huber_delta: float = 1.0,
     ):
         super().__init__()
+        if duration_loss_weight < 0:
+            raise ValueError("duration_loss_weight must be non-negative")
+        if duration_huber_delta <= 0:
+            raise ValueError("duration_huber_delta must be positive")
         self.sigma_min = sigma_min
         self.velocity_weighted = velocity_weighted
         self.timestep_distribution = timestep_distribution
         self.logit_normal_loc = logit_normal_loc
         self.logit_normal_scale = logit_normal_scale
         self.num_strata = num_strata
+        self.duration_loss_weight = duration_loss_weight
+        self.duration_huber_delta = duration_huber_delta
 
     def forward(
         self,
@@ -201,7 +211,24 @@ class FlowMatchingLoss(nn.Module):
         }
         if latent_mask is not None:
             model_kwargs["latent_mask"] = latent_mask
-        v_pred = model(**model_kwargs)
+        if self.duration_loss_weight > 0:
+            model_kwargs["return_duration_prediction"] = True
+        model_output = model(**model_kwargs)
+        if self.duration_loss_weight > 0:
+            if not isinstance(model_output, tuple) or len(model_output) != 2:
+                raise RuntimeError(
+                    "A positive duration_loss_weight requires an EchoDiT v2 model output."
+                )
+            v_pred, duration_prediction = model_output
+            if tuple(duration_prediction.shape) != (B,):
+                raise ValueError(
+                    "Duration prediction must have shape "
+                    f"{(B,)}; got {tuple(duration_prediction.shape)}."
+                )
+        else:
+            if not isinstance(model_output, torch.Tensor):
+                raise RuntimeError("Legacy flow loss expects a tensor velocity prediction.")
+            v_pred = model_output
 
         # Compute MSE loss
         loss = F.mse_loss(v_pred, v_target, reduction="none")
@@ -224,5 +251,20 @@ class FlowMatchingLoss(nn.Module):
             loss = loss.sum() / mask.sum().clamp(min=1.0)
         else:
             loss = loss.mean()
+
+        if self.duration_loss_weight > 0:
+            if latent_mask is None:
+                target_frames = torch.full((B,), T, device=device, dtype=torch.float32)
+            else:
+                target_frames = latent_mask.sum(dim=1, dtype=torch.float32)
+                if not bool((target_frames > 0).all()):
+                    raise ValueError("Every duration target must contain at least one valid frame.")
+            duration_target = torch.log1p(target_frames)
+            duration_loss = F.huber_loss(
+                duration_prediction.float(),
+                duration_target,
+                delta=self.duration_huber_delta,
+            )
+            loss = loss + self.duration_loss_weight * duration_loss
 
         return loss

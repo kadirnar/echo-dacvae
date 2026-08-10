@@ -290,6 +290,7 @@ def compare_solvers(
                 "speaker_conditioning": tts.supports_voice_cloning,
                 "multilingual": tts.supports_multilingual,
                 "cross_lingual": tts.supports_cross_lingual,
+                "learned_duration": getattr(tts, "uses_learned_duration", False),
                 "target_languages": list(tts.supported_languages),
                 "reference_languages": list(tts.supported_reference_languages),
             },

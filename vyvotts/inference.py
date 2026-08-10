@@ -40,6 +40,10 @@ class VoiceCloningUnsupportedError(RuntimeError):
     """Raised when reference audio is used with a text-only checkpoint."""
 
 
+class LearnedDurationUnsupportedError(RuntimeError):
+    """Raised when learned duration is requested without versioned trained weights."""
+
+
 class FlowMatchingTTSInference:
     """
     Inference pipeline for EchoDiT Flow Matching TTS.
@@ -68,6 +72,7 @@ class FlowMatchingTTSInference:
         speaker_num_heads: Speaker encoder attention heads (default: 8)
         speaker_intermediate_size: Speaker encoder MLP size (default: 2048)
         use_speaker_conditioning: Build speaker-conditioning state (default: inferred)
+        use_duration_predictor: Use learned duration only when checkpoint metadata validates it
     """
 
     def __init__(
@@ -101,6 +106,7 @@ class FlowMatchingTTSInference:
         timestep_embed_size: int = 256,
         adaln_rank: int = 128,
         norm_eps: float = 1e-6,
+        use_duration_predictor: bool | None = None,
     ):
         self.device = torch.device(device if torch.cuda.is_available() else "cpu")
         self.latent_size = latent_size
@@ -170,6 +176,18 @@ class FlowMatchingTTSInference:
         self.uses_language_conditioning = bool(use_language_conditioning)
         self.supported_languages = resolved_languages
         self.supports_multilingual = len(resolved_languages) > 1
+        checkpoint_duration = checkpoint.duration_capability()
+        if use_duration_predictor is None:
+            use_duration_predictor = checkpoint_duration.enabled
+        elif use_duration_predictor and not checkpoint_duration.enabled:
+            raise LearnedDurationUnsupportedError(
+                "The selected checkpoint has no versioned, trained duration predictor."
+            )
+        elif checkpoint_duration.enabled and not use_duration_predictor:
+            raise LearnedDurationUnsupportedError(
+                "Learned duration cannot be disabled for an EchoDiT v2 duration checkpoint."
+            )
+        self.uses_learned_duration = bool(use_duration_predictor)
         reference_language_capability = checkpoint.reference_language_capability()
         self.supported_reference_languages = reference_language_capability.supported_languages
         self.supports_cross_lingual = bool(
@@ -218,6 +236,10 @@ class FlowMatchingTTSInference:
             use_language_conditioning=self.uses_language_conditioning,
             supported_languages=self.supported_languages,
             supported_reference_languages=self.supported_reference_languages or None,
+            use_duration_predictor=self.uses_learned_duration,
+            duration_predictor_hidden_size=checkpoint_duration.hidden_size or 256,
+            duration_predictor_num_layers=checkpoint_duration.num_layers or 2,
+            duration_predictor_use_speaker=checkpoint_duration.uses_speaker,
         )
 
         # Load checkpoint
@@ -343,6 +365,34 @@ class FlowMatchingTTSInference:
     def estimate_duration(self, text: str, duration: float | None = None) -> float:
         """Estimate output length with the packaged, bounded duration policy."""
         return self.settings.duration.estimate(text, duration)
+
+    def _resolve_duration_shape(
+        self,
+        text: str,
+        duration: float | None,
+        conditioning_ids: torch.Tensor,
+        language_ids: torch.Tensor | None,
+        speaker_latent: torch.Tensor | None,
+    ) -> tuple[float, int]:
+        """Resolve seconds and DACVAE frames without granting capability to legacy weights."""
+        if duration is not None or not getattr(self, "uses_learned_duration", False):
+            seconds = self.estimate_duration(text, duration)
+            return seconds, int(seconds * self.frame_rate)
+
+        predicted = self.flow_model.predict_duration_frames(
+            conditioning_ids,
+            speaker_latent=speaker_latent,
+            language_ids=language_ids,
+        )
+        if predicted.numel() != 1:
+            raise RuntimeError("Single-utterance duration prediction must return one frame count.")
+        minimum_frames = max(1, math.ceil(self.settings.duration.minimum_seconds * self.frame_rate))
+        maximum_frames = max(
+            minimum_frames,
+            math.floor(self.settings.duration.maximum_seconds * self.frame_rate),
+        )
+        num_frames = max(minimum_frames, min(int(predicted.item()), maximum_frames))
+        return num_frames / self.frame_rate, num_frames
 
     def _align_speaker_latent(self, speaker_latent: torch.Tensor) -> torch.Tensor:
         if speaker_latent.ndim == 2:
@@ -552,10 +602,13 @@ class FlowMatchingTTSInference:
             speaker_latent=speaker_latent,
         )
 
-        # Estimate latent length
-        estimated_duration = self.estimate_duration(text, duration)
-
-        num_frames = int(estimated_duration * self.frame_rate)
+        estimated_duration, num_frames = self._resolve_duration_shape(
+            text,
+            duration,
+            conditioning_ids,
+            language_ids,
+            speaker_latent,
+        )
         latent_shape = (1, self.latent_size, num_frames)
         cfg_scale, cfg_mode, cfg_scale_text, cfg_scale_speaker = self._effective_cfg(
             cfg_scale=cfg_scale,
@@ -707,7 +760,21 @@ class FlowMatchingTTSInference:
 
         audios = []
         for text, language in zip(texts, selected_languages):
-            duration = min(self.estimate_duration(text), max_duration)
+            language_pair = self._resolve_language_pair(
+                language,
+                None,
+                has_reference=False,
+            )
+            conditioning_ids = self._prepare_conditioning(text, language_pair.target)
+            language_ids = self._language_ids(language_pair)
+            duration, _ = self._resolve_duration_shape(
+                text,
+                None,
+                conditioning_ids,
+                language_ids,
+                None,
+            )
+            duration = min(duration, max_duration)
             audio = self.synthesize(
                 text=text,
                 num_steps=num_steps,

@@ -13,6 +13,7 @@ from vyvotts.model_presets import resolve_model_architecture
 from vyvotts.models.flow_matching import create_flow_matching_echodit
 from vyvotts.training_utils import (
     freeze_layers,
+    resolve_duration_training_options,
     resolve_language_training_options,
     resolve_reference_language_training_options,
     resolve_speaker_training_options,
@@ -116,6 +117,8 @@ class EchoDiTFineTuner(Trainer):
             logit_normal_loc=config.get("logit_normal_loc", 0.0),
             logit_normal_scale=config.get("logit_normal_scale", 1.0),
             num_strata=config.get("num_strata", 10),
+            duration_loss_weight=config.get("duration_loss_weight", 0.0),
+            duration_huber_delta=config.get("duration_huber_delta", 1.0),
         )
 
         # HuggingFace API
@@ -258,6 +261,11 @@ def finetune(
         config,
         pretrained_checkpoint=pretrained_path,
     )
+    duration_options = resolve_duration_training_options(
+        config,
+        use_speaker_conditioning=use_speaker_conditioning,
+        pretrained_checkpoint=pretrained_path,
+    )
     (
         use_language_conditioning,
         initialize_language_conditioning,
@@ -289,6 +297,10 @@ def finetune(
         use_language_conditioning=use_language_conditioning,
         supported_languages=supported_languages,
         supported_reference_languages=supported_reference_languages,
+        use_duration_predictor=duration_options.enabled,
+        duration_predictor_hidden_size=duration_options.hidden_size,
+        duration_predictor_num_layers=duration_options.num_layers,
+        duration_predictor_use_speaker=duration_options.uses_speaker,
     )
     if is_main:
         print(f"Speaker conditioning: {'ENABLED' if use_speaker_conditioning else 'DISABLED'}")
@@ -297,6 +309,7 @@ def finetune(
             f"{'ENABLED' if use_language_conditioning else 'DISABLED'} "
             f"({', '.join(supported_languages)})"
         )
+        print(f"Learned duration: {'ENABLED' if duration_options.enabled else 'DISABLED'}")
 
     # Load pretrained checkpoint (on CPU to avoid GPU 0 memory spike)
     if pretrained_path:
@@ -308,6 +321,7 @@ def finetune(
             initialize_speaker_conditioning=initialize_speaker_conditioning,
             initialize_language_conditioning=initialize_language_conditioning,
             initialize_cross_lingual_capability=initialize_cross_lingual_capability,
+            initialize_duration_predictor=duration_options.initialize,
         )
         if is_main:
             print("Pretrained checkpoint loaded successfully!")

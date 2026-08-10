@@ -41,6 +41,15 @@ supported_languages: ["en"]
 # language set is stored in the checkpoint and gates cross-lingual inference.
 supported_reference_languages: null
 
+# EchoDiT v2 learned frame count. These weights are trained from target latent
+# lengths; enabling the module does not retrofit an existing checkpoint.
+use_duration_predictor: true
+duration_predictor_hidden_size: 256
+duration_predictor_num_layers: 2
+duration_predictor_use_speaker: false
+duration_loss_weight: 0.1
+duration_huber_delta: 1.0
+
 # Conditioning
 timestep_embed_size: 256   # Timestep embedding dimension
 adaln_rank: 128            # Low-rank AdaLN rank (for efficiency)
@@ -201,6 +210,7 @@ wandb_log_model: false
 # - RoPE for positional encoding
 # - Gated outputs in attention and MLP
 # - KV caching for efficient inference
+# - Versioned learned duration prediction from target-latent frame counts
 #
 # This is more sophisticated than the basic DiT and should provide:
 # - Better quality (joint attention)

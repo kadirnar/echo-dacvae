@@ -17,6 +17,7 @@ from vyvotts.languages import (
     LANGUAGE_REGISTRY_VERSION,
     language_from_id,
 )
+from vyvotts.models.duration import DURATION_PREDICTOR_VERSION, ECHODIT_ARCHITECTURE_VERSION
 from vyvotts.voice import (
     CROSS_LINGUAL_CAPABILITY_VERSION,
     SPEAKER_CONDITIONING_VERSION,
@@ -49,6 +50,14 @@ CROSS_LINGUAL_STATE_KEYS = {
     "reference_language_registry_version",
     "supported_reference_language_ids_metadata",
 }
+DURATION_METADATA_KEYS = {
+    "echodit_architecture_version",
+    "duration_predictor_version",
+    "duration_predictor_hidden_size_metadata",
+    "duration_predictor_num_layers_metadata",
+    "duration_predictor_uses_speaker_metadata",
+}
+DURATION_PARAMETER_PREFIX = "duration_predictor."
 
 
 class LegacySpeakerCheckpointError(RuntimeError):
@@ -61,6 +70,10 @@ class LegacyLanguageCheckpointError(RuntimeError):
 
 class LegacyCrossLingualCheckpointError(RuntimeError):
     """Raised when reference-language capability metadata is incomplete or invalid."""
+
+
+class LegacyDurationCheckpointError(RuntimeError):
+    """Raised when duration weights lack a complete, supported architecture contract."""
 
 
 @dataclass(frozen=True)
@@ -79,6 +92,16 @@ class ReferenceLanguageCheckpointInfo:
     supported_languages: tuple[str, ...] = ()
 
 
+@dataclass(frozen=True)
+class DurationCheckpointInfo:
+    """Validated learned-duration capability stored in one checkpoint."""
+
+    enabled: bool
+    hidden_size: int = 0
+    num_layers: int = 0
+    uses_speaker: bool = False
+
+
 def _scalar_metadata(
     state_dict: Mapping[str, torch.Tensor],
     key: str,
@@ -88,6 +111,139 @@ def _scalar_metadata(
     if not isinstance(value, torch.Tensor) or value.numel() != 1:
         raise error_type(f"Checkpoint metadata {key!r} must be a scalar tensor.")
     return int(value.item())
+
+
+def _duration_state_keys(state_dict: Mapping[str, torch.Tensor]) -> set[str]:
+    return DURATION_METADATA_KEYS | {
+        key for key in state_dict if key.startswith(DURATION_PARAMETER_PREFIX)
+    }
+
+
+def inspect_duration_capability(
+    state_dict: Mapping[str, torch.Tensor],
+) -> DurationCheckpointInfo:
+    """Validate EchoDiT v2 duration tensors without inferring capability from config."""
+    parameter_keys = {key for key in state_dict if key.startswith(DURATION_PARAMETER_PREFIX)}
+    present_metadata = DURATION_METADATA_KEYS.intersection(state_dict)
+    if not parameter_keys:
+        if present_metadata:
+            raise LegacyDurationCheckpointError(
+                "Duration metadata is present without duration predictor weights."
+            )
+        return DurationCheckpointInfo(enabled=False)
+
+    missing_metadata = DURATION_METADATA_KEYS - set(state_dict)
+    if missing_metadata:
+        raise LegacyDurationCheckpointError(
+            "Learned-duration weights require complete EchoDiT v2 metadata. "
+            f"Missing: {sorted(missing_metadata)}."
+        )
+
+    architecture_version = _scalar_metadata(
+        state_dict,
+        "echodit_architecture_version",
+        LegacyDurationCheckpointError,
+    )
+    predictor_version = _scalar_metadata(
+        state_dict,
+        "duration_predictor_version",
+        LegacyDurationCheckpointError,
+    )
+    hidden_size = _scalar_metadata(
+        state_dict,
+        "duration_predictor_hidden_size_metadata",
+        LegacyDurationCheckpointError,
+    )
+    num_layers = _scalar_metadata(
+        state_dict,
+        "duration_predictor_num_layers_metadata",
+        LegacyDurationCheckpointError,
+    )
+    uses_speaker_value = _scalar_metadata(
+        state_dict,
+        "duration_predictor_uses_speaker_metadata",
+        LegacyDurationCheckpointError,
+    )
+    if architecture_version != ECHODIT_ARCHITECTURE_VERSION:
+        raise LegacyDurationCheckpointError(
+            f"Unsupported EchoDiT architecture version: {architecture_version}."
+        )
+    if predictor_version != DURATION_PREDICTOR_VERSION:
+        raise LegacyDurationCheckpointError(
+            f"Unsupported duration predictor version: {predictor_version}."
+        )
+    if hidden_size <= 0 or num_layers <= 0:
+        raise LegacyDurationCheckpointError(
+            "Duration predictor hidden size and layer count must be positive."
+        )
+    if uses_speaker_value not in (0, 1):
+        raise LegacyDurationCheckpointError(
+            "duration_predictor_uses_speaker_metadata must be zero or one."
+        )
+
+    text_projection = state_dict.get("duration_predictor.text_projection.weight")
+    output_projection = state_dict.get("duration_predictor.output_projection.weight")
+    text_embedding = state_dict.get("dit.text_encoder.text_embedding.weight")
+    if not isinstance(text_projection, torch.Tensor) or text_projection.ndim != 2:
+        raise LegacyDurationCheckpointError("Duration text projection must be rank 2.")
+    if not isinstance(output_projection, torch.Tensor) or output_projection.ndim != 2:
+        raise LegacyDurationCheckpointError("Duration output projection must be rank 2.")
+    if not isinstance(text_embedding, torch.Tensor) or text_embedding.ndim != 2:
+        raise LegacyDurationCheckpointError(
+            "Duration checkpoints must include the EchoDiT text embedding."
+        )
+    if tuple(text_projection.shape) != (hidden_size, text_embedding.shape[1]):
+        raise LegacyDurationCheckpointError(
+            "Duration text projection does not match its stored hidden/text dimensions."
+        )
+    if tuple(output_projection.shape) != (1, hidden_size):
+        raise LegacyDurationCheckpointError(
+            "Duration output projection does not match the stored hidden size."
+        )
+
+    block_indices: set[int] = set()
+    for key in parameter_keys:
+        if not key.startswith("duration_predictor.blocks."):
+            continue
+        try:
+            block_indices.add(int(key.split(".", 3)[2]))
+        except (IndexError, ValueError) as exc:
+            raise LegacyDurationCheckpointError(
+                f"Invalid duration predictor block key: {key!r}."
+            ) from exc
+    if block_indices != set(range(num_layers)):
+        raise LegacyDurationCheckpointError(
+            "Duration predictor block tensors do not match the stored layer count."
+        )
+
+    speaker_projection = state_dict.get("duration_predictor.speaker_projection.weight")
+    uses_speaker = bool(uses_speaker_value)
+    if uses_speaker:
+        infer_speaker_conditioning_from_state_dict(state_dict, False)
+        speaker_encoder_projection = state_dict.get("dit.speaker_encoder.in_proj.weight")
+        if not isinstance(speaker_projection, torch.Tensor) or speaker_projection.ndim != 2:
+            raise LegacyDurationCheckpointError(
+                "Speaker-conditioned duration metadata requires its speaker projection."
+            )
+        if (
+            not isinstance(speaker_encoder_projection, torch.Tensor)
+            or speaker_encoder_projection.ndim != 2
+            or tuple(speaker_projection.shape) != (hidden_size, speaker_encoder_projection.shape[0])
+        ):
+            raise LegacyDurationCheckpointError(
+                "Duration speaker projection does not match the speaker encoder width."
+            )
+    elif speaker_projection is not None:
+        raise LegacyDurationCheckpointError(
+            "Text-only duration metadata cannot include a speaker projection."
+        )
+
+    return DurationCheckpointInfo(
+        enabled=True,
+        hidden_size=hidden_size,
+        num_layers=num_layers,
+        uses_speaker=uses_speaker,
+    )
 
 
 def _language_id_metadata(
@@ -415,6 +571,7 @@ def load_pretrained_checkpoint(
     initialize_speaker_conditioning: bool = False,
     initialize_language_conditioning: bool = False,
     initialize_cross_lingual_capability: bool = False,
+    initialize_duration_predictor: bool = False,
 ) -> Any:
     """Load training weights with the same speaker-version checks as inference."""
     path = Path(checkpoint_path).expanduser()
@@ -431,6 +588,7 @@ def load_pretrained_checkpoint(
         for key, value in state_dict.items()
     )
     checkpoint_reference_languages = inspect_reference_language_capability(normalized_state)
+    checkpoint_duration = inspect_duration_capability(normalized_state)
 
     model_keys = set(model.state_dict())
     model_uses_speaker = "null_speaker_embed" in model_keys
@@ -523,11 +681,36 @@ def load_pretrained_checkpoint(
             if key not in CROSS_LINGUAL_STATE_KEYS
         )
 
+    model_duration = inspect_duration_capability(model.state_dict())
+    if model_duration.enabled:
+        if initialize_duration_predictor:
+            if checkpoint_duration.enabled:
+                raise ValueError(
+                    "The pretrained checkpoint already has a duration predictor; "
+                    "disable initialize_duration_predictor."
+                )
+            strict = False
+        elif not checkpoint_duration.enabled:
+            raise RuntimeError(
+                "The model enables learned duration, but the pretrained checkpoint does not. "
+                "Set initialize_duration_predictor: true to train a new EchoDiT v2 head."
+            )
+        elif model_duration != checkpoint_duration:
+            raise RuntimeError(
+                "The model and pretrained checkpoint declare different duration architectures: "
+                f"{model_duration!r} != {checkpoint_duration!r}."
+            )
+    elif checkpoint_duration.enabled:
+        raise RuntimeError(
+            "A checkpoint with learned duration cannot be loaded into a legacy EchoDiT model."
+        )
+
     result = model.load_state_dict(normalized_state, strict=strict)
     if (
         initialize_speaker_conditioning
         or initialize_language_conditioning
         or initialize_cross_lingual_capability
+        or initialize_duration_predictor
     ):
         missing = set(result.missing_keys)
         expected_missing = set()
@@ -537,6 +720,8 @@ def load_pretrained_checkpoint(
             expected_missing.update(LANGUAGE_STATE_KEYS)
         if initialize_cross_lingual_capability:
             expected_missing.update(CROSS_LINGUAL_STATE_KEYS)
+        if initialize_duration_predictor:
+            expected_missing.update(_duration_state_keys(model.state_dict()))
         if missing != expected_missing or result.unexpected_keys:
             raise RuntimeError(
                 "The pretrained checkpoint is incompatible with conditioning initialization. "
@@ -618,6 +803,10 @@ class FlowCheckpoint:
         """Return validated reference-audio language coverage from architecture weights."""
         return inspect_reference_language_capability(self.architecture_state_dict)
 
+    def duration_capability(self) -> DurationCheckpointInfo:
+        """Return the strictly versioned learned-duration architecture facts."""
+        return inspect_duration_capability(self.architecture_state_dict)
+
     def infer_language_conditioning(self, fallback: bool = False) -> bool:
         capability = self.language_capability()
         return capability.enabled if capability.enabled else fallback
@@ -633,7 +822,10 @@ class FlowCheckpoint:
             state_dict: Mapping[str, torch.Tensor],
         ) -> Mapping[str, torch.Tensor]:
             ignored = (
-                SPEAKER_STATE_KEYS | LANGUAGE_STATE_KEYS | CROSS_LINGUAL_STATE_KEYS
+                SPEAKER_STATE_KEYS
+                | LANGUAGE_STATE_KEYS
+                | CROSS_LINGUAL_STATE_KEYS
+                | _duration_state_keys(state_dict)
             ) - model_keys
             if not ignored:
                 return state_dict
@@ -655,6 +847,8 @@ class FlowCheckpoint:
 
 __all__ = [
     "DEFAULT_DACVAE_HF_ID",
+    "DURATION_METADATA_KEYS",
+    "DurationCheckpointInfo",
     "FlowCheckpoint",
     "CROSS_LINGUAL_STATE_KEYS",
     "LANGUAGE_EMBEDDING_KEY",
@@ -662,6 +856,7 @@ __all__ = [
     "LegacySpeakerCheckpointError",
     "LegacyLanguageCheckpointError",
     "LegacyCrossLingualCheckpointError",
+    "LegacyDurationCheckpointError",
     "LanguageCheckpointInfo",
     "ReferenceLanguageCheckpointInfo",
     "MAIN_MODEL_BASE_FILENAME",
@@ -672,6 +867,7 @@ __all__ = [
     "SPEAKER_STATE_KEYS",
     "infer_speaker_conditioning_from_state_dict",
     "inspect_language_conditioning",
+    "inspect_duration_capability",
     "inspect_reference_language_capability",
     "load_pretrained_checkpoint",
     "resolve_flow_checkpoint",

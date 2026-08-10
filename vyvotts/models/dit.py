@@ -939,9 +939,18 @@ class EchoDiT(nn.Module):
         language_ids: torch.Tensor | None = None,
     ) -> list[tuple[torch.Tensor, torch.Tensor]]:
         """Precompute text KV cache."""
-        text_state = self.text_encoder(text_input_ids, text_mask, language_ids)
-        text_state = self.text_norm(text_state)
+        text_state = self.encode_text(text_input_ids, text_mask, language_ids)
         return [block.attention.get_kv_cache_text(text_state) for block in self.blocks]
+
+    def encode_text(
+        self,
+        text_input_ids: torch.Tensor,
+        text_mask: torch.Tensor | None = None,
+        language_ids: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Encode normalized text state for KV projection or auxiliary heads."""
+        text_state = self.text_encoder(text_input_ids, text_mask, language_ids)
+        return self.text_norm(text_state)
 
     def get_kv_cache_speaker(
         self,
@@ -949,9 +958,17 @@ class EchoDiT(nn.Module):
         speaker_mask: torch.Tensor | None = None,
     ) -> list[tuple[torch.Tensor, torch.Tensor]]:
         """Precompute speaker KV cache."""
-        speaker_state = self.speaker_encoder(speaker_latent, speaker_mask)
-        speaker_state = self.speaker_norm(speaker_state)
+        speaker_state = self.encode_speaker(speaker_latent, speaker_mask)
         return [block.attention.get_kv_cache_speaker(speaker_state) for block in self.blocks]
+
+    def encode_speaker(
+        self,
+        speaker_latent: torch.Tensor,
+        speaker_mask: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Encode normalized speaker state for KV projection or auxiliary heads."""
+        speaker_state = self.speaker_encoder(speaker_latent, speaker_mask)
+        return self.speaker_norm(speaker_state)
 
     def get_kv_cache_latent(
         self,
